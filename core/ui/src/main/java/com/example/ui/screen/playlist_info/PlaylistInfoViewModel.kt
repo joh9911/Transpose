@@ -58,7 +58,11 @@ class PlaylistInfoViewModel @Inject constructor(
     private fun loadInitialPlaylistItems(playlistId: String) {
         initialLoadJob?.cancel()
         initialLoadJob = viewModelScope.launch {
-            _playlistItemsState.value = PaginatedState.Loading
+            val cached = playlistRepository.cachedPlaylistItems(playlistId)
+            _playlistItemsState.value = if (cached == null) PaginatedState.Loading else {
+                Logger.i("PLAYLIST_ITEMS_CACHED playlistId=$playlistId count=${cached.size}")
+                PaginatedState.Success(items = cached, hasMore = false, isLoadingMore = false)
+            }
             try {
                 val result = playlistRepository.fetchPlaylistItemsResult(playlistId)
                 if (result.isSuccess) {
@@ -69,6 +73,7 @@ class PlaylistInfoViewModel @Inject constructor(
                             "count=${items.size} hasMore=$hasMore"
                     )
 
+                    if (items.isEmpty() && cached != null) return@launch
                     if (items.isEmpty()) {
                         Logger.e("PLAYLIST_ITEMS_INITIAL_EMPTY_FINAL playlistId=$playlistId hasMore=$hasMore")
                     }
@@ -82,13 +87,13 @@ class PlaylistInfoViewModel @Inject constructor(
                     val exception = result.exceptionOrNull()
                     val message = exception?.message ?: "Unknown error occurred"
                     Logger.e("PLAYLIST_ITEMS_INITIAL_FAILED playlistId=$playlistId message=$message", exception)
-                    _playlistItemsState.value = PaginatedState.Error(message)
+                    if (cached == null) _playlistItemsState.value = PaginatedState.Error(message)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Logger.e("PLAYLIST_ITEMS_INITIAL_EXCEPTION playlistId=$playlistId", e)
-                _playlistItemsState.value = PaginatedState.Error(e.message ?: "Unknown error")
+                if (cached == null) _playlistItemsState.value = PaginatedState.Error(e.message ?: "Unknown error")
             }
         }
     }

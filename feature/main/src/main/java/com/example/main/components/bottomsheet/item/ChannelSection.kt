@@ -133,8 +133,8 @@ fun ChannelSectionContent(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
-        shadowElevation = 0.dp
+        tonalElevation = 0.dp,
+        shadowElevation = 1.dp
     ) {
         Row(
             modifier = Modifier
@@ -190,8 +190,8 @@ fun LocalFileSectionContent(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
             color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 1.dp,
-            shadowElevation = 0.dp
+            tonalElevation = 0.dp,
+            shadowElevation = 1.dp
         ) {
             Row(
                 modifier = Modifier
@@ -261,8 +261,8 @@ fun ChannelSectionShimmer() {
             .fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
-        shadowElevation = 0.dp
+        tonalElevation = 0.dp,
+        shadowElevation = 1.dp
     ) {
         Row(
             modifier = Modifier

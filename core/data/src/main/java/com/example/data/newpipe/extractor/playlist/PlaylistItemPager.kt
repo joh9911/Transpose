@@ -21,14 +21,8 @@ class PlaylistItemPager(
 
     override fun extract(page: ListExtractor.InfoItemsPage<out InfoItem>): List<PlaylistItem> {
         val result = mutableListOf<PlaylistItem>()
-        val itemTypeCounts = page.items
-            .groupingBy { item -> item::class.simpleName ?: "Unknown" }
-            .eachCount()
-
         for (infoItem in page.items) {
             if (infoItem is StreamInfoItem) {
-                Logger.d("PlaylistItemPager extract - videoId: $infoItem, uploaderId: ${infoItem.uploaderUrl}")
-
                 val videoId = getId(streamLinkHandler, infoItem.url)
                 val uploaderId = getId(channelLinkHandler, infoItem.uploaderUrl)
 
@@ -39,6 +33,7 @@ class PlaylistItemPager(
         }
 
         if (result.isEmpty()) {
+            val itemTypeCounts = page.items.groupingBy { it::class.simpleName }.eachCount()
             Logger.e(
                 "PLAYLIST_ITEMS_EMPTY_AFTER_MAPPING rawCount=${page.items.size} " +
                     "types=$itemTypeCounts hasNext=${page.hasNextPage()}"

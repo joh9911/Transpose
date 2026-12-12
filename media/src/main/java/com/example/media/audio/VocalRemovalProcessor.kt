@@ -27,7 +27,8 @@ import javax.inject.Singleton
 @OptIn(UnstableApi::class)
 @Singleton
 class VocalRemovalProcessor @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val thermalPolicy: VocalRemovalThermalPolicy
 ) : AudioProcessor {
 
     private enum class OutputState { BYPASS, WARMUP, ACTIVE, STARVED }
@@ -72,13 +73,19 @@ class VocalRemovalProcessor @Inject constructor(
         private const val PREBUFFER_MAX_X100 = 300
         private const val STARVED_RECOVERY_MIN_X100 = PREBUFFER_HIGH_X100
         private const val ACTIVE_SHORTFALL_GRACE_CHUNKS = 12
-        private const val SHORTFALL_BOUNDARY_FADE_SAMPLES = 128
         private const val INPUT_RING_INITIAL_CHUNKS = 10
         private const val OUTPUT_RING_INITIAL_CHUNKS = 10
         private const val RING_MAX_CHUNKS = 48
         private const val SESSION_IDLE_TIMEOUT_SEC = 30L
         private const val INFERENCE_THREAD_PRIORITY = Process.THREAD_PRIORITY_DISPLAY
         private const val FORCE_UNSUPPORTED_FOR_UI_CHECK = false
+        private const val XNNPACK_THREADS_PROPERTY = "debug.transpose.vocal.xnnpack_threads"
+        private const val STARTUP_CHUNKS_PROPERTY = "debug.transpose.vocal.startup_chunks"
+        private const val RUNTIME_LOGS_PROPERTY = "debug.transpose.vocal.rt_logs"
+        private const val RUNTIME_LOGS_REFRESH_NS = 1_000_000_000L
+        private const val DEFAULT_XNNPACK_THREADS = 4
+        private const val MIN_XNNPACK_THREADS = 1
+        private const val MAX_XNNPACK_THREADS = 4
 
         private val nativeLibraryAvailable: Boolean = runCatching {
             System.loadLibrary("vocal_removal_native")
@@ -127,6 +134,9 @@ class VocalRemovalProcessor @Inject constructor(
         }
 
     @Volatile
+    var disableVocalRemovalForThermal: (() -> Unit)? = null
+
+    @Volatile
     var mixRatio: Float = 1.0f
 
     @Volatile
@@ -154,20 +164,34 @@ class VocalRemovalProcessor @Inject constructor(
     private var sessionReleaseTask: ScheduledFuture<*>? = null
     @Volatile private var modelLoading = false
     @Volatile private var mdxModelHandle: Long = 0L
-    private val mdxThreads: Int = 4
 
     @Volatile private var nativeHandle: Long = 0L
 
+    @Volatile private var runtimeLogsEnabled = false
+    @Volatile private var runtimeLogsRefreshAfterNs = 0L
+
     private fun logVocal(message: String) {
-        if (BuildConfig.DEBUG) Log.i(TAG, message)
+        if (shouldEmitRuntimeDiagnosticLogs()) Log.i(TAG, message)
     }
 
     private fun logPipe(message: String) {
-        if (BuildConfig.DEBUG) Log.i(PIPE_TAG, message)
+        if (shouldEmitRuntimeDiagnosticLogs()) Log.i(PIPE_TAG, message)
     }
 
     private fun logPerfWarning(message: String) {
-        if (BuildConfig.DEBUG) Log.w(TAG, message)
+        if (shouldEmitRuntimeDiagnosticLogs()) Log.w(TAG, message)
+    }
+
+    private fun shouldEmitRuntimeDiagnosticLogs(): Boolean {
+        if (BuildConfig.DEBUG) return true
+
+        val now = System.nanoTime()
+        if (now < runtimeLogsRefreshAfterNs) return runtimeLogsEnabled
+
+        val enabled = readDebugSystemProperty(RUNTIME_LOGS_PROPERTY) == "1"
+        runtimeLogsEnabled = enabled
+        runtimeLogsRefreshAfterNs = now + RUNTIME_LOGS_REFRESH_NS
+        return enabled
     }
 
     private fun namedThreadFactory(name: String, priority: Int): ThreadFactory {
@@ -253,7 +277,19 @@ class VocalRemovalProcessor @Inject constructor(
     private var starvedTransitions = 0
     private var lastPerfLogChunk = 0
     private var processIntervalMs = 0f
+    private val warmup = VocalRemovalWarmup()
+    private val outputHealth = VocalRemovalOutputHealth()
+    private val gapFade = VocalRemovalGapFade()
+    private val inputDroppedBytes = AtomicLong(0)
+    private val outputDroppedBytes = AtomicLong(0)
+    private var lastScheduleWaitMs = 0f
     private var activeShortfallStreak = 0
+    private val rollingTelemetry = VocalRemovalRollingTelemetry()
+    private val performanceHint = VocalRemovalPerformanceHint(
+        context = context,
+        logInfo = ::logVocal,
+        logWarning = ::logPerfWarning
+    )
 
     private var procStftInput: ByteBuffer = ByteBuffer.allocateDirect(0).order(ByteOrder.nativeOrder())
     private var procIstftOutput: ByteBuffer = ByteBuffer.allocateDirect(0).order(ByteOrder.nativeOrder())
@@ -392,6 +428,7 @@ class VocalRemovalProcessor @Inject constructor(
                 // Last-resort backpressure handling. Prefer keeping stream continuity over hard failure.
                 val dropped = inputRing.discard(maxOf(bytesPerFrame, processIntervalBytes / 4))
                 if (dropped <= 0) break
+                inputDroppedBytes.addAndGet(dropped.toLong())
             }
         }
 
@@ -405,8 +442,11 @@ class VocalRemovalProcessor @Inject constructor(
         outputState = when (outputState) {
             OutputState.BYPASS -> OutputState.WARMUP
             OutputState.WARMUP -> {
-                if (isModelReady() && processedAvail >= warmupActivationBytes) OutputState.ACTIVE
-                else OutputState.WARMUP
+                if (isModelReady() && warmup.ready(processedAvail, processIntervalBytes, inputBytes / bytesPerFrame)) {
+                    OutputState.ACTIVE
+                } else {
+                    OutputState.WARMUP
+                }
             }
             OutputState.ACTIVE -> {
                 if (processedAvail >= inputBytes) {
@@ -437,7 +477,7 @@ class VocalRemovalProcessor @Inject constructor(
         if (wasActive != isNowActive) {
             logVocal(
                 "STATE from=$prevOutputState to=$outputState processor=$PROCESSOR_NAME processedAvail=$processedAvail " +
-                    "inputBytes=$inputBytes preBufferBytes=$preBufferBytes warmupBytes=$warmupActivationBytes " +
+                    "inputBytes=$inputBytes preBufferBytes=$preBufferBytes warmupBytes=$warmupActivationBytes heldFrames=${warmup.heldFrames} " +
                     "recoveryBytes=$starvedRecoveryBytes modelReady=${isModelReady()} " +
                     "channels=${inputAudioFormat.channelCount} avgInferMs=${avgInferMs.toInt()} " +
                     "maxInferMs=${inferMaxMs.toInt()} starvedTransitions=$starvedTransitions"
@@ -451,20 +491,22 @@ class VocalRemovalProcessor @Inject constructor(
         if (isNowActive) {
             val read = synchronized(outputLock) { outputRing.readToArray(scratchOut, inputBytes) }
             if (read < inputBytes) {
-                fillProcessedShortfallWithoutDry(read, inputBytes)
+                outputHealth.record(inputBytes, read, bytesPerFrame)
             }
+            gapFade.fill(scratchOut, read, inputBytes, prevTail, bytesPerFrame)
         } else {
             synchronized(outputLock) {
                 val maxBufferedWhileInactive = preBufferBytes + (processIntervalBytes * 4)
                 val excess = outputRing.availableBytes() - maxBufferedWhileInactive
                 if (excess > processIntervalBytes) {
                     // Keep enough processed backlog to recover from STARVED/WARMUP without exposing dry audio.
-                    outputRing.discard(excess)
+                    outputDroppedBytes.addAndGet(outputRing.discard(excess).toLong())
                 }
             }
             // During WARMUP/STARVED, do not expose delayed dry/original audio.
             // Dry output sounds like vocal-removal failure to users; wait silently until processed audio is ready.
-            fillShortfallWithFadeToSilence(0, inputBytes)
+            scratchOut.fill(0, 0, inputBytes)
+            gapFade.reset() // Transitions into and out of STARVED use the longer crossfade.
         }
 
         if (crossfadeActive) {
@@ -479,12 +521,8 @@ class VocalRemovalProcessor @Inject constructor(
         outputBuffer = out
     }
 
-    private fun warmupActivationPreBufferBytes(): Int {
-        if (processIntervalBytes <= 0) return preBufferBytes
-        // Keep first activation fast on devices that can stay ahead of real time.
-        // Larger preBuffer is still used for STARVED recovery and diagnostics.
-        return minOf(preBufferBytes, processIntervalBytes)
-    }
+    private fun warmupActivationPreBufferBytes(): Int =
+        VocalRemovalBufferPolicy.startupBytes(processIntervalBytes, warmup.chunks)
 
     private fun starvedRecoveryPreBufferBytes(): Int {
         if (processIntervalBytes <= 0) return preBufferBytes
@@ -558,6 +596,12 @@ class VocalRemovalProcessor @Inject constructor(
         lastIstftMs = 0f
         lastTotalMs = 0f
         resetDetailedStageMetrics()
+        rollingTelemetry.reset()
+        outputHealth.reset()
+        gapFade.reset()
+        inputDroppedBytes.set(0)
+        outputDroppedBytes.set(0)
+        warmup.reset(readDebugSystemProperty(STARTUP_CHUNKS_PROPERTY))
         inferCount = 0
         lastPerfLogChunk = 0
         starvedTransitions = 0
@@ -570,6 +614,7 @@ class VocalRemovalProcessor @Inject constructor(
             "RESET stage=vocal enabled=$enabled state=$outputState nativeHandle=$nativeHandle modelReady=${isModelReady()}"
         )
         flush()
+        performanceHint.close()
         if (nativeHandle != 0L) {
             nativeReleaseStft(nativeHandle)
             nativeHandle = 0L
@@ -615,6 +660,12 @@ class VocalRemovalProcessor @Inject constructor(
         lastIstftMs = 0f
         lastTotalMs = 0f
         resetDetailedStageMetrics()
+        rollingTelemetry.reset()
+        outputHealth.reset()
+        gapFade.reset()
+        inputDroppedBytes.set(0)
+        outputDroppedBytes.set(0)
+        warmup.reset(readDebugSystemProperty(STARTUP_CHUNKS_PROPERTY))
         inferCount = 0
         lastPerfLogChunk = 0
         starvedTransitions = 0
@@ -656,6 +707,12 @@ class VocalRemovalProcessor @Inject constructor(
         lastIstftMs = 0f
         lastTotalMs = 0f
         resetDetailedStageMetrics()
+        rollingTelemetry.reset()
+        outputHealth.reset()
+        gapFade.reset()
+        inputDroppedBytes.set(0)
+        outputDroppedBytes.set(0)
+        warmup.reset(readDebugSystemProperty(STARTUP_CHUNKS_PROPERTY))
         inferCount = 0
         starvedTransitions = 0
         lastPerfLogChunk = 0
@@ -731,7 +788,7 @@ class VocalRemovalProcessor @Inject constructor(
 
     private fun maybeUpdateAdaptivePreBuffer() {
         if (inferCount < PERF_WARMUP_CHUNKS || processIntervalMs <= 0f || processIntervalBytes <= 0) return
-        val ratio = avgInferMs / processIntervalMs
+        val ratio = avgTotalMs / processIntervalMs
         val multiplierX100 = when {
             starvedTransitions > 0 -> PREBUFFER_MAX_X100
             ratio <= 0.50f -> PREBUFFER_DEFAULT_X100
@@ -746,7 +803,7 @@ class VocalRemovalProcessor @Inject constructor(
             logVocal(
                 "Adaptive preBuffer updated: ${preBufferMs.toInt()}ms " +
                 "(ratio=${String.format(Locale.US, "%.2f", ratio)}, " +
-                    "avgInfer=${avgInferMs.toInt()}ms, budget=${processIntervalMs.toInt()}ms, " +
+                    "avgTotal=${avgTotalMs.toInt()}ms, budget=${processIntervalMs.toInt()}ms, " +
                     "starvedTransitions=$starvedTransitions)"
             )
         }
@@ -761,7 +818,7 @@ class VocalRemovalProcessor @Inject constructor(
         val preBufferMs = preBufferBytes * 1000f / (inputAudioFormat.sampleRate * bytesPerFrame)
         logVocal(
             "Adaptive preBuffer forced after STARVED: ${preBufferMs.toInt()}ms " +
-                "(avgInfer=${avgInferMs.toInt()}ms, budget=${processIntervalMs.toInt()}ms, " +
+                "(avgTotal=${avgTotalMs.toInt()}ms, budget=${processIntervalMs.toInt()}ms, " +
                 "starvedTransitions=$starvedTransitions)"
         )
     }
@@ -782,12 +839,21 @@ class VocalRemovalProcessor @Inject constructor(
         val inputAvailMs = bytesToMs(inputAvail)
         val outputAvailMs = bytesToMs(outputAvail)
         val callsPerSec = if (processIntervalMs > 0f) 1000f / processIntervalMs else 0f
+        val telemetrySnapshot = rollingTelemetry.currentSnapshot()
+        val stageP50Ms = telemetrySnapshot?.stagePercentiles { it.p50 } ?: emptyStagePercentiles()
+        val stageP95Ms = telemetrySnapshot?.stagePercentiles { it.p95 } ?: emptyStagePercentiles()
+        val stageP99Ms = telemetrySnapshot?.stagePercentiles { it.p99 } ?: emptyStagePercentiles()
+        val filterP95Ms = telemetrySnapshot?.filter?.p95 ?: 0f
+        val totalP95Ms = telemetrySnapshot?.total?.p95 ?: 0f
+        val totalP99Ms = telemetrySnapshot?.total?.p99 ?: 0f
         logVocal(
             "INFER processor=$PROCESSOR_NAME chunks=$inferCount avgMs=${inferAvg.toInt()} " +
                 "emaMs=${avgInferMs.toInt()} maxMs=${inferMaxMs.toInt()} " +
                 "stageAvgMs=stft:${(stftSumMs / inferCount).toInt()},onnx:${(onnxSumMs / inferCount).toInt()},istft:${(istftSumMs / inferCount).toInt()},total:${(totalSumMs / inferCount).toInt()} " +
                 "stageEmaMs=stft:${avgStftMs.toInt()},onnx:${avgOnnxMs.toInt()},istft:${avgIstftMs.toInt()},total:${avgTotalMs.toInt()} " +
                 "stageMaxMs=stft:${stftMaxMs.toInt()},onnx:${onnxMaxMs.toInt()},istft:${istftMaxMs.toInt()},total:${totalMaxMs.toInt()} " +
+                "stageP50Ms=$stageP50Ms stageP95Ms=$stageP95Ms stageP99Ms=$stageP99Ms " +
+                "filterP95Ms=${filterP95Ms.toInt()} totalP95Ms=${totalP95Ms.toInt()} totalP99Ms=${totalP99Ms.toInt()} " +
                 "budgetMs=${processIntervalMs.toInt()} preBufferMs=${preBufferMs.toInt()} " +
                 "inputAvailMs=${inputAvailMs.toInt()} outputAvailMs=${outputAvailMs.toInt()} " +
                 "callsPerSec=${String.format(Locale.US, "%.2f", callsPerSec)} " +
@@ -801,6 +867,10 @@ class VocalRemovalProcessor @Inject constructor(
             inferCount % LAST_INFER_LOG_EVERY_CHUNKS == 0
         if (!shouldLog) return
         val rtf = if (processIntervalMs > 0f) lastOnnxMs / processIntervalMs else 0f
+        val totalRtf = if (processIntervalMs > 0f) lastTotalMs / processIntervalMs else 0f
+        val health = outputHealth.snapshot()
+        val sampleRate = inputAudioFormat.sampleRate.coerceAtLeast(1)
+        val missingMs = health.missingFrames * 1000L / sampleRate
         val inputAvail = if (::inputRing.isInitialized) synchronized(inputLock) { inputRing.availableBytes() } else 0
         val outputAvail = if (::outputRing.isInitialized) synchronized(outputLock) { outputRing.availableBytes() } else 0
         logVocal(
@@ -813,6 +883,12 @@ class VocalRemovalProcessor @Inject constructor(
                 "filter:${lastFilterMs.toInt()},nativeIstft:${lastNativeIstftMs.toInt()}," +
                 "post:${lastPostMs.toInt()} " +
                 "budgetMs=${processIntervalMs.toInt()} rtf=${String.format(Locale.US, "%.2f", rtf)} " +
+                "totalRtf=${String.format(Locale.US, "%.2f", totalRtf)} queuePhase=before_publish " +
+                "scheduleWaitMs=${lastScheduleWaitMs.toInt()} startupTargetMs=${bytesToMs(warmupActivationPreBufferBytes()).toInt()} " +
+                "recoveryTargetMs=${bytesToMs(starvedRecoveryPreBufferBytes()).toInt()} " +
+                "shortfallEvents=${health.shortfallEvents} missingOutputMs=$missingMs " +
+                "maxMissingFrames=${health.maxMissingFrames} inputDroppedBytes=${inputDroppedBytes.get()} " +
+                "outputDroppedBytes=${outputDroppedBytes.get()} " +
                 "inputAvailMs=${bytesToMs(inputAvail).toInt()} outputAvailMs=${bytesToMs(outputAvail).toInt()}"
         )
     }
@@ -829,6 +905,18 @@ class VocalRemovalProcessor @Inject constructor(
         return bytes * 1000f / (inputAudioFormat.sampleRate * bytesPerFrame)
     }
 
+    private fun VocalRemovalTelemetrySnapshot.stagePercentiles(
+        value: (VocalRemovalPercentiles) -> Float
+    ): String {
+        return "stft:${value(stft).toInt()},onnx:${value(onnxNative).toInt()}," +
+            "filter:${value(filter).toInt()},istft:${value(istft).toInt()},total:${value(total).toInt()}," +
+            "input:${value(inputAvailable).toInt()},output:${value(outputAvailable).toInt()}"
+    }
+
+    private fun emptyStagePercentiles(): String {
+        return "stft:0,onnx:0,filter:0,istft:0,total:0,input:0,output:0"
+    }
+
     private fun ensureScratchCapacity(bytes: Int) {
         if (scratchInput.size < bytes) {
             scratchInput = ByteArray(bytes)
@@ -842,63 +930,6 @@ class VocalRemovalProcessor @Inject constructor(
         }
         outputBuf.clear()
         return outputBuf
-    }
-
-    private fun fillProcessedShortfallWithoutDry(processedBytes: Int, totalBytes: Int) {
-        if (processedBytes <= 0) {
-            fillShortfallWithFadeToSilence(0, totalBytes)
-            return
-        }
-        if (processedBytes >= totalBytes) return
-
-        val missingBytes = totalBytes - processedBytes
-        val fadeSamples = minOf(SHORTFALL_BOUNDARY_FADE_SAMPLES, missingBytes / 2)
-        val fadeBytes = fadeSamples * 2
-
-        if (fadeBytes <= 0 || processedBytes < 2) {
-            java.util.Arrays.fill(scratchOut, processedBytes, totalBytes, 0.toByte())
-            return
-        }
-
-        val lastProcessed =
-            ((scratchOut[processedBytes - 1].toInt() shl 8) or (scratchOut[processedBytes - 2].toInt() and 0xFF)).toShort()
-
-        for (i in 0 until fadeSamples) {
-            val dstIndex = processedBytes + (i * 2)
-            val alpha = (i + 1).toFloat() / fadeSamples.toFloat()
-            val blended = (lastProcessed.toInt() * (1f - alpha)).toInt()
-                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-            scratchOut[dstIndex] = (blended and 0xFF).toByte()
-            scratchOut[dstIndex + 1] = (blended shr 8).toByte()
-        }
-
-        val remainStart = processedBytes + fadeBytes
-        if (remainStart < totalBytes) {
-            java.util.Arrays.fill(scratchOut, remainStart, totalBytes, 0.toByte())
-        }
-    }
-
-    private fun fillShortfallWithFadeToSilence(startByte: Int, totalBytes: Int) {
-        if (startByte >= totalBytes) return
-        val fadeSamples = minOf(SHORTFALL_BOUNDARY_FADE_SAMPLES, (totalBytes - startByte) / 2)
-        val oldSample: Short = if (prevTail.size >= 2) {
-            val idx = prevTail.size - 2
-            ((prevTail[idx + 1].toInt() shl 8) or (prevTail[idx].toInt() and 0xFF)).toShort()
-        } else {
-            0
-        }
-        for (i in 0 until fadeSamples) {
-            val dstIndex = startByte + (i * 2)
-            val alpha = (i + 1).toFloat() / fadeSamples.toFloat()
-            val blended = (oldSample.toInt() * (1f - alpha)).toInt()
-                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-            scratchOut[dstIndex] = (blended and 0xFF).toByte()
-            scratchOut[dstIndex + 1] = (blended shr 8).toByte()
-        }
-        val remainStart = startByte + (fadeSamples * 2)
-        if (remainStart < totalBytes) {
-            java.util.Arrays.fill(scratchOut, remainStart, totalBytes, 0.toByte())
-        }
     }
 
     private fun applyCrossfade(data: ByteArray, length: Int) {
@@ -990,8 +1021,19 @@ class VocalRemovalProcessor @Inject constructor(
             logVocal("MODEL_COPY skip asset=$MODEL_LOG_NAME bytes=${modelFile.length()}")
         }
 
-        logVocal("BACKEND_ATTACH runtime=Native_ONNXRuntime requested=$BACKEND_REQUEST cpuFallback=disabled")
-        val handle = nativeInitMdxModel(modelFile.absolutePath, mdxThreads, modelDimF, 4)
+        val selectedXnnpackThreads = readSelectedXnnpackThreads()
+        logVocal(
+            "BACKEND_ATTACH runtime=Native_ONNXRuntime requested=$BACKEND_REQUEST " +
+                "cpuFallback=allowed xnnpackThreads=$selectedXnnpackThreads " +
+                "property=$XNNPACK_THREADS_PROPERTY"
+        )
+        val profilePrefix = if (readDebugSystemProperty("debug.transpose.vocal.ort_profile") == "1") {
+            val directory = File(context.filesDir, "vocal_profiles").apply { mkdirs() }
+            logVocal("ORT_PROFILE enabled=true timingIncludesProfilingOverhead=true")
+            File(directory, "mdx").absolutePath
+        } else null
+        val fixedFrames = if (readDebugSystemProperty("debug.transpose.vocal.fixed_shape") == "1") modelTargetT else 0
+        val handle = nativeInitMdxModel(modelFile.absolutePath, selectedXnnpackThreads, modelDimF, 4, profilePrefix, fixedFrames)
         if (handle == 0L) {
             throw IllegalStateException("nativeInitMdxModel returned 0 for $MODEL_LOG_NAME")
         }
@@ -1000,7 +1042,34 @@ class VocalRemovalProcessor @Inject constructor(
         logVocal("BACKEND_READY processor=$PROCESSOR_NAME runtime=Native_ONNXRuntime requested=$BACKEND_REQUEST model=$MODEL_LOG_NAME dimF=$modelDimF T=$modelTargetT io=$modelIo")
     }
 
+    private fun readSelectedXnnpackThreads(): Int {
+        val propertyValue = readDebugSystemProperty(XNNPACK_THREADS_PROPERTY)
+        val requestedXnnpackThreads = propertyValue
+            ?.toIntOrNull()
+            ?.coerceIn(MIN_XNNPACK_THREADS, MAX_XNNPACK_THREADS)
+            ?: DEFAULT_XNNPACK_THREADS
+        val thermalDecision = thermalPolicy.poll()
+        val selectedXnnpackThreads = thermalDecision.nextSessionXnnpackThreads(requestedXnnpackThreads)
+        logVocal(
+            "THREAD_PROFILE property=$XNNPACK_THREADS_PROPERTY raw=${propertyValue ?: "<unset>"} " +
+                "requestedXnnpackThreads=$requestedXnnpackThreads activeXnnpackThreads=$selectedXnnpackThreads " +
+                "range=$MIN_XNNPACK_THREADS..$MAX_XNNPACK_THREADS thermalPolicy=${thermalDecision.policyState}"
+        )
+        return selectedXnnpackThreads
+    }
+
+    private fun readDebugSystemProperty(name: String): String? {
+        return runCatching {
+            val systemProperties = Class.forName("android.os.SystemProperties")
+            val get = systemProperties.getMethod("get", String::class.java, String::class.java)
+            (get.invoke(null, name, "") as? String)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
     private fun closeCurrentModelSession() {
+        performanceHint.close()
         val handle = mdxModelHandle
         mdxModelHandle = 0L
         if (handle != 0L) {
@@ -1033,13 +1102,18 @@ class VocalRemovalProcessor @Inject constructor(
         processingScheduled = true
         shouldStopProcessing = false
         val gen = processingGeneration.get()
-        modelProcessExecutor.execute { processChunksInBackground(gen) }
+        val scheduledAtNs = System.nanoTime()
+        modelProcessExecutor.execute {
+            lastScheduleWaitMs = (System.nanoTime() - scheduledAtNs) / 1_000_000f
+            processChunksInBackground(gen)
+        }
     }
 
     private fun processChunksInBackground(gen: Long) {
         try {
             val handle = nativeHandle
             if (handle == 0L || !isModelReady()) return
+            performanceHint.ensureSessionForCurrentThread(processIntervalMs)
 
             while (!shouldStopProcessing) {
                 if (!enabled || gen != processingGeneration.get()) return
@@ -1063,6 +1137,7 @@ class VocalRemovalProcessor @Inject constructor(
                         }
                         val dropped = outputRing.discard(maxOf(bytesPerFrame, processIntervalBytes / 4))
                         if (dropped <= 0) break
+                        outputDroppedBytes.addAndGet(dropped.toLong())
                     }
                 }
                 synchronized(inputLock) {
@@ -1132,14 +1207,17 @@ class VocalRemovalProcessor @Inject constructor(
 
         packModelInput(frames)
         val tPack = System.nanoTime()
+        val thermalDecision = thermalPolicy.poll()
+        if (!handleVocalRemovalThermalDecision(thermalDecision)) return false
         lastNativeOnnxMs = 0f
         lastUnpackMs = 0f
         if (!runModel(frames)) return false
         val t2 = System.nanoTime()
-        val modelOutputConvertedToInstrumental = MODEL_OUTPUTS_VOCAL &&
+        val applyConfidenceFilter = MODEL_OUTPUTS_VOCAL &&
             VOCAL_CONFIDENCE_FILTER_ENABLED &&
+            !thermalDecision.disableConfidenceFilter &&
             !vocalOnlyMode
-        if (modelOutputConvertedToInstrumental) {
+        if (applyConfidenceFilter) {
             if (!applyVocalConfidenceSpectralFilter(handle, frames)) return false
         }
         val tFilter = System.nanoTime()
@@ -1158,7 +1236,7 @@ class VocalRemovalProcessor @Inject constructor(
             mixRatio.coerceIn(0f, 1f),
             VOCAL_SUBTRACT_GAIN,
             MODEL_OUTPUTS_VOCAL,
-            modelOutputConvertedToInstrumental,
+            false, // Filter produces a removal component; subtract from full-band dry PCM.
             vocalOnlyMode
         )
         val mixedInNative = outSamples == processIntervalSamples
@@ -1187,7 +1265,7 @@ class VocalRemovalProcessor @Inject constructor(
         val tAfterVerify = System.nanoTime()
 
         if (!mixedInNative) {
-            mixOutputIntervalFallback(pcmData, outInterval, modelOutputConvertedToInstrumental)
+            mixOutputIntervalFallback(pcmData, outInterval, false)
         }
         val t4 = System.nanoTime()
 
@@ -1195,6 +1273,18 @@ class VocalRemovalProcessor @Inject constructor(
         val inferMs = (t2 - t1) / 1_000_000f
         val istftMs = (t3 - t2) / 1_000_000f
         val totalMs = ((t4 - t0) - verifyNs) / 1_000_000f
+        val filterMs = (tFilter - t2) / 1_000_000f
+        val nativeIstftMs = (t3 - tFilter) / 1_000_000f
+        val inputAvailMs = if (::inputRing.isInitialized) {
+            bytesToMs(synchronized(inputLock) { inputRing.availableBytes() })
+        } else {
+            0f
+        }
+        val outputAvailMs = if (::outputRing.isInitialized) {
+            bytesToMs(synchronized(outputLock) { outputRing.availableBytes() })
+        } else {
+            0f
+        }
         inferCount += 1
         inferSumMs += inferMs
         if (inferMs > inferMaxMs) inferMaxMs = inferMs
@@ -1212,14 +1302,26 @@ class VocalRemovalProcessor @Inject constructor(
         lastTotalMs = totalMs
         lastCopyInMs = (tCopyIn - t0) / 1_000_000f
         lastPackMs = (tPack - t1) / 1_000_000f
-        lastFilterMs = (tFilter - t2) / 1_000_000f
-        lastNativeIstftMs = (t3 - tFilter) / 1_000_000f
+        lastFilterMs = filterMs
+        lastNativeIstftMs = nativeIstftMs
         lastPostMs = (t4 - tAfterVerify) / 1_000_000f
-        avgInferMs = avgInferMs * (1 - INFER_EMA_ALPHA) + inferMs * INFER_EMA_ALPHA
+        performanceHint.reportActualDuration(totalMs)
+        rollingTelemetry.record(
+            VocalRemovalTelemetrySample(
+                stftMs = stftMs,
+                onnxNativeMs = inferMs,
+                filterMs = filterMs,
+                istftMs = nativeIstftMs,
+                totalMs = totalMs,
+                inputAvailableMs = inputAvailMs,
+                outputAvailableMs = outputAvailMs
+            )
+        )
+        avgInferMs = if (inferCount == 1) inferMs else avgInferMs * (1 - INFER_EMA_ALPHA) + inferMs * INFER_EMA_ALPHA
         avgStftMs = avgStftMs * (1 - INFER_EMA_ALPHA) + stftMs * INFER_EMA_ALPHA
         avgOnnxMs = avgOnnxMs * (1 - INFER_EMA_ALPHA) + inferMs * INFER_EMA_ALPHA
         avgIstftMs = avgIstftMs * (1 - INFER_EMA_ALPHA) + istftMs * INFER_EMA_ALPHA
-        avgTotalMs = avgTotalMs * (1 - INFER_EMA_ALPHA) + totalMs * INFER_EMA_ALPHA
+        avgTotalMs = if (inferCount == 1) totalMs else avgTotalMs * (1 - INFER_EMA_ALPHA) + totalMs * INFER_EMA_ALPHA
         maybeUpdateAdaptivePreBuffer()
         maybeLogLastInference()
         maybeLogPerfSnapshot()
@@ -1231,6 +1333,29 @@ class VocalRemovalProcessor @Inject constructor(
         }
 
         return true
+    }
+
+    private fun handleVocalRemovalThermalDecision(decision: VocalRemovalThermalDecision): Boolean {
+        if (decision.policyState == VocalRemovalThermalState.Normal &&
+            decision.sampleState == VocalRemovalThermalState.Normal
+        ) {
+            return true
+        }
+
+        val thermalStatus = decision.sample?.thermalStatus
+        val thermalHeadroom = decision.sample?.thermalHeadroom
+        logVocal(
+            "VocalRemovalThermal policyState=${decision.policyState} sampleState=${decision.sampleState} " +
+                "thermalStatus=${thermalStatus ?: "unsupported"} " +
+                "thermalHeadroom=${thermalHeadroom?.let { String.format(Locale.US, "%.3f", it) } ?: "unsupported"} " +
+                "hysteresis=hot3/recover10 disableConfidenceFilter=${decision.disableConfidenceFilter} " +
+                "disableVocalRemoval=${decision.disableVocalRemoval}"
+        )
+
+        if (!decision.disableVocalRemoval) return true
+
+        disableVocalRemovalForThermal?.invoke()
+        return false
     }
 
     private fun mixOutputIntervalFallback(
@@ -1367,6 +1492,10 @@ class VocalRemovalProcessor @Inject constructor(
     private fun applyVocalConfidenceSpectralFilterFallback(frames: Int, channelCount: Int) {
         val channelStride = modelDimF * frames
         val sampleRate = inputAudioFormat.sampleRate.toFloat()
+        // Intentional curve change: interpolate on vocal power ratio, not magnitude ratio.
+        val low2 = VOCAL_CONFIDENCE_LOW * VOCAL_CONFIDENCE_LOW
+        val high2 = VOCAL_CONFIDENCE_HIGH * VOCAL_CONFIDENCE_HIGH
+        val denominator = maxOf(1e-6f, high2 - low2)
 
         for (channel in 0 until channelCount) {
             val channelOffset = channel * channelStride
@@ -1383,12 +1512,11 @@ class VocalRemovalProcessor @Inject constructor(
                     val vocalReal = procIstftRealFloats.get(index)
                     val vocalImag = procIstftImagFloats.get(index)
 
-                    val mixMag = kotlin.math.sqrt((mixReal * mixReal) + (mixImag * mixImag))
-                    val vocalMag = kotlin.math.sqrt((vocalReal * vocalReal) + (vocalImag * vocalImag))
-                    val confidence = if (mixMag > 1e-6f) (vocalMag / mixMag).coerceIn(0f, 1.5f) else 0f
                     val strength = if (inVocalBand) {
-                        ((confidence - VOCAL_CONFIDENCE_LOW) /
-                            (VOCAL_CONFIDENCE_HIGH - VOCAL_CONFIDENCE_LOW)).coerceIn(0f, 1f)
+                        val mixPow = (mixReal * mixReal) + (mixImag * mixImag) + 1e-9f
+                        val vocalPow = (vocalReal * vocalReal) + (vocalImag * vocalImag)
+                        val conf2 = vocalPow / mixPow
+                        ((conf2 - low2) / denominator).coerceIn(0f, 1f)
                     } else {
                         0f
                     }
@@ -1396,8 +1524,8 @@ class VocalRemovalProcessor @Inject constructor(
 
                     val instrumentalReal = (mixReal - (vocalReal * VOCAL_SUBTRACT_GAIN)) * attenuation
                     val instrumentalImag = (mixImag - (vocalImag * VOCAL_SUBTRACT_GAIN)) * attenuation
-                    procIstftRealFloats.put(index, instrumentalReal)
-                    procIstftImagFloats.put(index, instrumentalImag)
+                    procIstftRealFloats.put(index, mixReal - instrumentalReal)
+                    procIstftImagFloats.put(index, mixImag - instrumentalImag)
                 }
             }
         }
@@ -1433,11 +1561,11 @@ class VocalRemovalProcessor @Inject constructor(
         lastOnnxMs = inferMs
         lastIstftMs = istftMs
         lastTotalMs = totalMs
-        avgInferMs = avgInferMs * (1 - INFER_EMA_ALPHA) + inferMs * INFER_EMA_ALPHA
+        avgInferMs = if (inferCount == 1) inferMs else avgInferMs * (1 - INFER_EMA_ALPHA) + inferMs * INFER_EMA_ALPHA
         avgStftMs = avgStftMs * (1 - INFER_EMA_ALPHA) + stftMs * INFER_EMA_ALPHA
         avgOnnxMs = avgOnnxMs * (1 - INFER_EMA_ALPHA) + inferMs * INFER_EMA_ALPHA
         avgIstftMs = avgIstftMs * (1 - INFER_EMA_ALPHA) + istftMs * INFER_EMA_ALPHA
-        avgTotalMs = avgTotalMs * (1 - INFER_EMA_ALPHA) + totalMs * INFER_EMA_ALPHA
+        avgTotalMs = if (inferCount == 1) totalMs else avgTotalMs * (1 - INFER_EMA_ALPHA) + totalMs * INFER_EMA_ALPHA
         maybeUpdateAdaptivePreBuffer()
         maybeLogLastInference()
         maybeLogPerfSnapshot()
@@ -1757,7 +1885,7 @@ class VocalRemovalProcessor @Inject constructor(
 
     private external fun nativeReleaseStft(handle: Long)
 
-    private external fun nativeInitMdxModel(modelPath: String, threads: Int, dimF: Int, channels: Int): Long
+    private external fun nativeInitMdxModel(modelPath: String, threads: Int, dimF: Int, channels: Int, profilePrefix: String?, fixedFrames: Int): Long
 
     private external fun nativeRunMdxModel(
         handle: Long, inputBuffer: ByteBuffer, outputBuffer: ByteBuffer, frames: Int

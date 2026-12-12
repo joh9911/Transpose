@@ -40,6 +40,12 @@ class AudioEffectsManager @Inject constructor(
     private var lastChorusDetune = Float.NaN
     private var lastChorusStereo = Float.NaN
 
+    init {
+        vocalRemovalProcessor.disableVocalRemovalForThermal = {
+            disableVocalRemovalForThermal()
+        }
+    }
+
     // =========================
     // Pitch / Tempo
     // =========================
@@ -133,6 +139,14 @@ class AudioEffectsManager @Inject constructor(
     }
 
     fun disableVocalRemovalForBackground() {
+        disableVocalRemoval()
+    }
+
+    private fun disableVocalRemovalForThermal() {
+        disableVocalRemoval()
+    }
+
+    private fun disableVocalRemoval() {
         if (!_isVocalRemovalEnabled.value) return
 
         _isVocalRemovalEnabled.value = false
@@ -451,19 +465,20 @@ class AudioEffectsManager @Inject constructor(
     private val _isToneFilterEnabled = MutableStateFlow(false)
     val isToneFilterEnabled: StateFlow<Boolean> = _isToneFilterEnabled.asStateFlow()
 
+    private val defaultToneFilter = ToneFilterPresets.getPreset(ToneFilterPresets.PRESET_VOCAL_FOCUS)
     private val _toneFilterPreset = MutableStateFlow(ToneFilterPresets.PRESET_VOCAL_FOCUS)
     val toneFilterPreset: StateFlow<Int> = _toneFilterPreset.asStateFlow()
 
-    private val _toneFilterLowCutHz = MutableStateFlow(700f)
+    private val _toneFilterLowCutHz = MutableStateFlow(defaultToneFilter.lowCutHz)
     val toneFilterLowCutHz: StateFlow<Float> = _toneFilterLowCutHz.asStateFlow()
 
-    private val _toneFilterHighCutHz = MutableStateFlow(12000f)
+    private val _toneFilterHighCutHz = MutableStateFlow(defaultToneFilter.highCutHz)
     val toneFilterHighCutHz: StateFlow<Float> = _toneFilterHighCutHz.asStateFlow()
 
-    private val _toneFilterLowShelfDb = MutableStateFlow(2.5f)
+    private val _toneFilterLowShelfDb = MutableStateFlow(defaultToneFilter.lowShelfDb)
     val toneFilterLowShelfDb: StateFlow<Float> = _toneFilterLowShelfDb.asStateFlow()
 
-    private val _toneFilterHighShelfDb = MutableStateFlow(-2.5f)
+    private val _toneFilterHighShelfDb = MutableStateFlow(defaultToneFilter.highShelfDb)
     val toneFilterHighShelfDb: StateFlow<Float> = _toneFilterHighShelfDb.asStateFlow()
 
     fun updateIsToneFilterEnabled() {
@@ -499,16 +514,7 @@ class AudioEffectsManager @Inject constructor(
         )
     }
 
-    fun initToneFilterValues() {
-        _toneFilterPreset.value = ToneFilterPresets.PRESET_VOCAL_FOCUS
-        val preset = ToneFilterPresets.getPreset(ToneFilterPresets.PRESET_VOCAL_FOCUS)
-        _toneFilterLowCutHz.value = preset.lowCutHz
-        _toneFilterHighCutHz.value = preset.highCutHz
-        _toneFilterLowShelfDb.value = preset.lowShelfDb
-        _toneFilterHighShelfDb.value = preset.highShelfDb
-        setToneFilterParams()
-    }
-
+    fun initToneFilterValues() = updateToneFilterPreset(ToneFilterPresets.PRESET_VOCAL_FOCUS)
 
     // =========================
     // Signalsmith EQ

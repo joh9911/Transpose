@@ -70,6 +70,7 @@
     <string name="chrome_extension_unavailable">Unable to open the Chrome Web Store on this device.</string>
 
     <!-- Playback Errors -->
+    <string name="playback_no_streams">No playable video and audio streams are available.</string>
     <string name="playback_error">This video can\'t be played. Check your connection and try again.</string>
     <string name="playback_error_skip_next">Playback failed. Skipping to the next video.</string>
 
@@ -77,4 +78,14 @@
     <string name="unknown_artist">Unknown Artist</string>
     <string name="local_search_hint">Search local files</string>
 
+    <string name="player_show_controls">Show playback controls</string>
+    <string name="player_seek_position">Playback position</string>
+    <string name="player_quality_settings">Quality settings</string>
+    <string name="player_collapse">Collapse player</string>
+    <string name="player_previous">Previous item</string>
+    <string name="player_next">Next item</string>
+    <string name="player_pause">Pause</string>
+    <string name="player_play">Play</string>
+    <string name="player_exit_fullscreen">Exit fullscreen</string>
+    <string name="player_fullscreen">Fullscreen</string>
 </resources>

@@ -1,6 +1,6 @@
 package com.example.main.components.bottomsheet
 
-import android.os.SystemClock
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -10,14 +10,21 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -29,6 +36,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -49,15 +58,22 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
@@ -69,7 +85,6 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.domain.model.playable.PlayerMode
 import com.example.domain.model.playable.PlayableItem
-import com.example.domain.model.playable.supportedPlayerModes
 import com.example.main.MainViewModel
 import com.example.main.R
 import com.example.main.components.bottomsheet.GraphicsLayerConstants.PEEK_HEIGHT
@@ -80,7 +95,10 @@ import com.example.main.components.bottomsheet.item.PlaylistFloatingButton
 import com.example.main.components.bottomsheet.item.VideoDetailPanel
 import com.example.main.components.bottomsheet.state.VideoDetailUiState
 import com.example.util.constants.AppColors
-import com.example.util.ToastUtil
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -99,12 +117,14 @@ object GraphicsLayerConstants {
 
 
 @androidx.annotation.OptIn(UnstableApi::class)
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
 fun PlayerBottomSheet(
     mainViewModel: MainViewModel,
     bottomSheetState: SheetState,
     bottomSheetOffset: () -> Float,
+    isFullscreen: Boolean,
+    onFullscreenChange: (Boolean) -> Unit,
     onNavigateToChannelScreen: (String) -> Unit,
     onVideoDetailTouchActiveChanged: (Boolean) -> Unit,
 ) = trace("PlayerBottomSheet") {
@@ -113,7 +133,7 @@ fun PlayerBottomSheet(
     val mediaController by mainViewModel.mediaControllerFlow.collectAsStateWithLifecycle()
     val isPlaying by mainViewModel.isPlaying.collectAsStateWithLifecycle()
     val currentItem by mainViewModel.currentItem.collectAsStateWithLifecycle()
-    val playerMode by mainViewModel.playerMode.collectAsStateWithLifecycle()
+    val playerMode = PlayerMode.VIDEO
 
     if (currentItem == null && bottomSheetState.currentValue == SheetValue.Hidden) {
         return@trace
@@ -126,10 +146,9 @@ fun PlayerBottomSheet(
     val currentPlaylistIndex by mainViewModel.currentPlaylistIndex.collectAsStateWithLifecycle()
     val currentPlaylistInfo by mainViewModel.currentPlaylistInfo.collectAsStateWithLifecycle()
 
-    val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     var showPlaylistModal by remember { mutableStateOf(false) }
-    var showQualityModal by remember { mutableStateOf(false) }
+    var showQualityModal by remember(currentItem?.id) { mutableStateOf(false) }
     val playerHeight = LocalConfiguration.current.screenWidthDp.dp / GraphicsLayerConstants.PLAYER_ASPECT_RATIO
     val playerHeightPx = with(LocalDensity.current) { playerHeight.roundToPx() }
     val onVideoDetailTouchActiveChangedState by rememberUpdatedState(onVideoDetailTouchActiveChanged)
@@ -142,13 +161,32 @@ fun PlayerBottomSheet(
     }
     var canShowPlayerOverlay by remember { mutableStateOf(false) }
 
+    val detailListState = key(currentItem?.id) { rememberLazyListState() }
+    var beforeFullscreen by remember(currentItem?.id) { mutableStateOf<DetailScrollAnchor?>(null) }
+    LaunchedEffect(isFullscreen, detailListState) {
+        if (!isFullscreen) {
+            val anchor = beforeFullscreen ?: return@LaunchedEffect
+            // Both the system bars and the sheet can resize the list during rotation.
+            snapshotFlow { detailListState.layoutInfo }
+                .filter { it.viewportSize.height > 0 }
+                .debounce(200)
+                .first()
+            if (beforeFullscreen == anchor) {
+                detailListState.requestScrollToItem(anchor.index, anchor.offset)
+                beforeFullscreen = null
+            }
+        }
+    }
+    var isScrubbing by remember { mutableStateOf(false) }
     var isPlayerChromeVisible by remember { mutableStateOf(false) }
     val isVideoContentReady = currentItem is PlayableItem.Local ||
         videoDetailUiState is VideoDetailUiState.Success
-    val canShowVideoControls = canShowPlayerOverlay && isVideoContentReady
+    val canShowVideoControls = (isFullscreen || canShowPlayerOverlay) && isVideoContentReady
 
-    LaunchedEffect(isPlayerFullyExpanded) {
-        if (isPlayerFullyExpanded) {
+    LaunchedEffect(isPlayerFullyExpanded, isFullscreen) {
+        if (isFullscreen) {
+            canShowPlayerOverlay = true
+        } else if (isPlayerFullyExpanded) {
             delay(120)
             canShowPlayerOverlay = true
         } else {
@@ -172,7 +210,8 @@ fun PlayerBottomSheet(
         }
     }
 
-    if (showQualityModal) {
+    val canChooseQuality = currentItem is PlayableItem.Remote && videoDetailUiState is VideoDetailUiState.Success
+    if (showQualityModal && canChooseQuality) {
         val videoQuality by mainViewModel.videoQuality.collectAsStateWithLifecycle()
         VideoQualityBottomSheet(
             videoDetailUiState = videoDetailUiState,
@@ -184,49 +223,65 @@ fun PlayerBottomSheet(
 
 
     Box(
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (isFullscreen) Color.Black else Color.Transparent)
     ) {
         trace("MainPlayerLayout") {
             Box(
-                modifier = Modifier
+                modifier = if (isFullscreen) {
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .height(playerHeight)
+                        .graphicsLayer {
+                            val progress = bottomSheetOffset()
+                            scaleY = calculateScaleFactorY(progress, playerHeight)
+                            transformOrigin = TransformOrigin(0.5f, 0f)
+                        }
+                        .background(AppColors.BlueBackground)
+                        .clickable {
+                            coroutineScope.launch {
+                                bottomSheetState.expand()
+                            }
+                        }
+                })
+        }
+
+        if (!isFullscreen) {
+            PlayerBottomSheetHeader(
+                bottomSheetOffset = bottomSheetOffset,
+                bottomSheetState = bottomSheetState,
+                isPlaying = isPlaying,
+                displayTitle = currentItem?.title ?: "",
+                onPlayPause = mainViewModel::playPause,
+                onStop = mainViewModel::stopPlayback
+            )
+        }
+
+        Box(
+            modifier = if (isFullscreen) {
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            } else {
+                Modifier
                     .fillMaxWidth()
                     .height(playerHeight)
                     .graphicsLayer {
                         val progress = bottomSheetOffset()
-                        scaleY = calculateScaleFactorY(progress, playerHeight)
-                        transformOrigin = TransformOrigin(0.5f, 0f)
-                    }
-                    .background(AppColors.BlueBackground)
-                    .clickable {
-                        coroutineScope.launch {
-                            bottomSheetState.expand()
+                        scaleX = when {
+                            progress < 0f -> GraphicsLayerConstants.MIN_SCALE
+                            progress < GraphicsLayerConstants.SCALE_THRESHOLD -> calculateDefaultScaleX(progress)
+                            else -> 1f
                         }
-                    })
-        }
-
-        PlayerBottomSheetHeader(
-            bottomSheetOffset = bottomSheetOffset,
-            bottomSheetState = bottomSheetState,
-            isPlaying = isPlaying,
-            displayTitle = currentItem?.title ?: "",
-            onPlayPause = mainViewModel::playPause,
-            onStop = mainViewModel::stopPlayback
-        )
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(playerHeight)
-                .graphicsLayer {
-                    val progress = bottomSheetOffset()
-                    scaleX = when {
-                        progress < 0f -> GraphicsLayerConstants.MIN_SCALE
-                        progress < GraphicsLayerConstants.SCALE_THRESHOLD -> calculateDefaultScaleX(progress)
-                        else -> 1f
+                        scaleY = calculateScaleFactorY(progress, playerHeight)
+                        transformOrigin = TransformOrigin(0f, 0f)
                     }
-                    scaleY = calculateScaleFactorY(progress, playerHeight)
-                    transformOrigin = TransformOrigin(0f, 0f)
-                }
+            }
         ) {
             when (playerMode) {
                 PlayerMode.VIDEO -> {
@@ -269,6 +324,7 @@ fun PlayerBottomSheet(
                         PlayerVideoChromeOverlay(
                             isPlaying = isPlaying,
                             isChromeVisible = isPlayerChromeVisible,
+                            isScrubbing = isScrubbing,
                             onChromeVisibleChange = { isPlayerChromeVisible = it },
                             mediaPositionProvider = {
                                 mediaController?.currentPosition ?: 0L
@@ -277,13 +333,23 @@ fun PlayerBottomSheet(
                                 mediaController?.duration?.takeIf { it > 0 } ?: 0L
                             },
                             onCollapse = {
-                                coroutineScope.launch {
-                                    bottomSheetState.partialExpand()
+                                if (isFullscreen) {
+                                    onFullscreenChange(false)
+                                } else {
+                                    coroutineScope.launch {
+                                        bottomSheetState.partialExpand()
+                                    }
                                 }
                             },
-                            onQualityClick = { showQualityModal = true },
+                            onQualityClick = if (canChooseQuality) ({ showQualityModal = true }) else null,
                             onFullscreenClick = {
-                                ToastUtil.showShort(context, R.string.fullscreen_mode_coming_soon)
+                                if (!isFullscreen) {
+                                    beforeFullscreen = DetailScrollAnchor(
+                                        detailListState.firstVisibleItemIndex,
+                                        detailListState.firstVisibleItemScrollOffset
+                                    )
+                                }
+                                onFullscreenChange(!isFullscreen)
                             },
                             onPlayPause = mainViewModel::playPause,
                             onSeekBy = mainViewModel::seekBy,
@@ -292,9 +358,12 @@ fun PlayerBottomSheet(
                             hasPrevious = currentPlaylistIndex > 0,
                             hasNext = currentPlaylistIndex >= 0 &&
                                 currentPlaylistIndex < currentPlaylist.lastIndex,
+                            isFullscreen = isFullscreen,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
+                    val isProgressVisible = canShowVideoControls &&
+                        (!isFullscreen || isPlayerChromeVisible)
                     PlayerVideoProgressTrack(
                         mediaPositionProvider = {
                             mediaController?.currentPosition ?: 0L
@@ -302,15 +371,28 @@ fun PlayerBottomSheet(
                         mediaDurationProvider = {
                             mediaController?.duration?.takeIf { it > 0 } ?: 0L
                         },
-                        showThumb = canShowVideoControls && isPlayerChromeVisible,
-                        enabled = canShowVideoControls,
+                        showThumb = isProgressVisible && isPlayerChromeVisible,
+                        enabled = isProgressVisible,
+                        isDragging = isScrubbing,
+                        onDraggingChange = { isScrubbing = it },
                         onSeekTo = mainViewModel::seekTo,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .height(14.dp)
+                            .then(
+                                if (isFullscreen) {
+                                    Modifier.windowInsetsPadding(
+                                        WindowInsets.safeDrawing.only(
+                                            WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
+                                        )
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .height(if (isFullscreen) FULLSCREEN_SCRUBBER_HEIGHT else 14.dp)
                             .graphicsLayer {
-                                alpha = if (canShowVideoControls) 1f else 0f
+                                alpha = if (isProgressVisible) 1f else 0f
                             }
                     )
                 }
@@ -323,68 +405,77 @@ fun PlayerBottomSheet(
                 }
             }
         }
-        VideoDetailPanel(
-            videoDetailUiState = videoDetailUiState,
-            currentItem = currentItem,
-            myPlaylists = myPlaylists,
-            pitchValue = pitchValue,
-            tempoValue = tempoValue,
-            onPlayVideo = mainViewModel::playVideo,
-            onPitchPlusOne = mainViewModel::pitchPlusOne,
-            onPitchMinusOne = mainViewModel::pitchMinusOne,
-            onPitchInit = mainViewModel::initPitchValue,
-            onTempoPlusOne = mainViewModel::tempoPlusOne,
-            onTempoMinusOne = mainViewModel::tempoMinusOne,
-            onTempoInit = mainViewModel::initTempoValue,
-            onAddItemToPlaylist = mainViewModel::addItemToPlaylist,
-            onNavigateToChannelScreen = onNavigateToChannelScreen,
-            bottomSheetState = bottomSheetState,
-            reservePlaylistButtonSpace = currentPlaylist.isNotEmpty(),
-            modifier = Modifier
-                .fillMaxSize()
-                .offset {
-                    val progress = bottomSheetOffset()
-                    val visiblePlayerHeight = playerHeightPx * calculateScaleFactorY(
-                        progress,
-                        playerHeight
-                    )
-                    IntOffset(
-                        x = 0,
-                        y = (visiblePlayerHeight - playerHeightPx).roundToInt()
-                    )
-                }
-                .padding(top = playerHeight)
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        awaitFirstDown(
-                            requireUnconsumed = false,
-                            pass = PointerEventPass.Initial
+        if (!isFullscreen) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .offset {
+                        val progress = bottomSheetOffset()
+                        val visiblePlayerHeight = playerHeightPx * calculateScaleFactorY(
+                            progress,
+                            playerHeight
                         )
-                        onVideoDetailTouchActiveChangedState(true)
-                        try {
-                            do {
-                                val event = awaitPointerEvent(PointerEventPass.Initial)
-                            } while (event.changes.any { it.pressed })
-                        } finally {
-                            onVideoDetailTouchActiveChangedState(false)
-                        }
+                        IntOffset(
+                            x = 0,
+                            y = (visiblePlayerHeight - playerHeightPx).roundToInt()
+                        )
                     }
-                }
-                .graphicsLayer {
-                    val progress = bottomSheetOffset()
-                    alpha = if (progress < 0) 1f else progress.pow(3).coerceAtLeast(0f)
-                }
-        )
-        PlaylistFloatingButton(
-            currentPlaylist = currentPlaylist,
-            playlistTitle = currentPlaylistInfo?.title,
-            bottomSheetState = bottomSheetState,
-            onClick = { showPlaylistModal = true },
-            bottomSheetOffset = bottomSheetOffset,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 24.dp)
-        )
+                    .padding(top = playerHeight)
+            ) {
+                VideoDetailPanel(
+                    videoDetailUiState = videoDetailUiState,
+                    currentItem = currentItem,
+                    myPlaylists = myPlaylists,
+                    pitchValue = pitchValue,
+                    tempoValue = tempoValue,
+                    onPlayVideo = mainViewModel::playVideo,
+                    onPitchPlusOne = mainViewModel::pitchPlusOne,
+                    onPitchMinusOne = mainViewModel::pitchMinusOne,
+                    onPitchInit = mainViewModel::initPitchValue,
+                    onTempoPlusOne = mainViewModel::tempoPlusOne,
+                    onTempoMinusOne = mainViewModel::tempoMinusOne,
+                    onTempoInit = mainViewModel::initTempoValue,
+                    onAddItemToPlaylist = mainViewModel::addItemToPlaylist,
+                    onNavigateToChannelScreen = onNavigateToChannelScreen,
+                    bottomSheetState = bottomSheetState,
+                    listState = detailListState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(
+                                    requireUnconsumed = false,
+                                    pass = PointerEventPass.Initial
+                                )
+                                beforeFullscreen = null
+                                onVideoDetailTouchActiveChangedState(true)
+                                try {
+                                    do {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    } while (event.changes.any { it.pressed })
+                                } finally {
+                                    onVideoDetailTouchActiveChangedState(false)
+                                }
+                            }
+                        }
+                        .graphicsLayer {
+                            val progress = bottomSheetOffset()
+                            alpha = if (progress < 0) 1f else progress.pow(3).coerceAtLeast(0f)
+                        }
+                )
+                PlaylistFloatingButton(
+                    currentPlaylist = currentPlaylist,
+                    playlistTitle = currentPlaylistInfo?.title,
+                    bottomSheetState = bottomSheetState,
+                    onClick = { showPlaylistModal = true },
+                    bottomSheetOffset = bottomSheetOffset,
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(bottom = 24.dp)
+                )
+            }
+        }
 
     }
 }
@@ -393,11 +484,12 @@ fun PlayerBottomSheet(
 private fun PlayerVideoChromeOverlay(
     isPlaying: Boolean,
     isChromeVisible: Boolean,
+    isScrubbing: Boolean,
     onChromeVisibleChange: (Boolean) -> Unit,
     mediaPositionProvider: () -> Long,
     mediaDurationProvider: () -> Long,
     onCollapse: () -> Unit,
-    onQualityClick: () -> Unit,
+    onQualityClick: (() -> Unit)?,
     onFullscreenClick: () -> Unit,
     onPlayPause: () -> Unit,
     onSeekBy: (Long) -> Unit,
@@ -405,12 +497,13 @@ private fun PlayerVideoChromeOverlay(
     onNext: () -> Unit,
     hasPrevious: Boolean,
     hasNext: Boolean,
+    isFullscreen: Boolean,
     modifier: Modifier = Modifier
 ) {
     var displayedPositionMs by remember { mutableLongStateOf(mediaPositionProvider().coerceAtLeast(0L)) }
     var displayedDurationMs by remember { mutableLongStateOf(mediaDurationProvider().coerceAtLeast(0L)) }
     var seekFeedbackDirection by remember { mutableIntStateOf(0) }
-    var suppressSingleTapUntilMs by remember { mutableLongStateOf(0L) }
+    var seekFeedbackSequence by remember { mutableIntStateOf(0) }
     val isChromeVisibleState by rememberUpdatedState(isChromeVisible)
     val mediaPositionProviderState by rememberUpdatedState(mediaPositionProvider)
     val mediaDurationProviderState by rememberUpdatedState(mediaDurationProvider)
@@ -423,31 +516,35 @@ private fun PlayerVideoChromeOverlay(
         }
     }
 
-    LaunchedEffect(seekFeedbackDirection) {
+    LaunchedEffect(seekFeedbackDirection, seekFeedbackSequence) {
         if (seekFeedbackDirection != 0) {
             delay(650)
             seekFeedbackDirection = 0
         }
     }
 
-    LaunchedEffect(isChromeVisible) {
-        if (isChromeVisible) {
-            delay(3_000)
+    val accessibility = LocalAccessibilityManager.current
+    LaunchedEffect(isChromeVisible, isScrubbing, accessibility) {
+        if (isChromeVisible && !isScrubbing) {
+            val timeout = accessibility?.calculateRecommendedTimeoutMillis(
+                originalTimeoutMillis = 3_000L,
+                containsIcons = true,
+                containsText = true,
+                containsControls = true
+            ) ?: 3_000L
+            delay(timeout)
             onChromeVisibleChange(false)
         }
     }
 
     fun handleSingleTap() {
-        if (SystemClock.uptimeMillis() < suppressSingleTapUntilMs) {
-            return
-        }
         seekFeedbackDirection = 0
         onChromeVisibleChange(!isChromeVisibleState)
     }
     fun handleDoubleTap(direction: Int) {
-        suppressSingleTapUntilMs = SystemClock.uptimeMillis() + PLAYER_DOUBLE_TAP_SINGLE_TAP_SUPPRESS_MS
         onChromeVisibleChange(false)
         seekFeedbackDirection = direction
+        seekFeedbackSequence++
         onSeekBy(direction * PLAYER_DOUBLE_TAP_SEEK_MS)
     }
 
@@ -457,12 +554,22 @@ private fun PlayerVideoChromeOverlay(
         if (isChromeVisible) {
             PlayerChromeScrim(modifier = Modifier.fillMaxSize())
         }
+        val revealLabel = stringResource(R.string.player_show_controls)
         PlayerGestureLayer(
-            isChromeVisible = { isChromeVisibleState },
+            isFullscreen = isFullscreen,
             onTap = ::handleSingleTap,
             onSeekBackward = { handleDoubleTap(-1) },
             onSeekForward = { handleDoubleTap(1) },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize().then(
+                if (isChromeVisible) Modifier else Modifier.semantics {
+                    role = Role.Button
+                    contentDescription = revealLabel
+                    onClick {
+                        onChromeVisibleChange(true)
+                        true
+                    }
+                }
+            )
         )
         if (isChromeVisible) {
             PlayerChromeControls(
@@ -477,7 +584,16 @@ private fun PlayerVideoChromeOverlay(
                 onNext = onNext,
                 hasPrevious = hasPrevious,
                 hasNext = hasNext,
-                modifier = Modifier.fillMaxSize()
+                isFullscreen = isFullscreen,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (isFullscreen) {
+                            Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+                        } else {
+                            Modifier
+                        }
+                    )
             )
         }
         if (seekFeedbackDirection != 0) {
@@ -497,9 +613,11 @@ private fun PlayerVideoChromeOverlay(
     }
 }
 
+private data class DetailScrollAnchor(val index: Int, val offset: Int)
+
+private val FULLSCREEN_SCRUBBER_HEIGHT = 48.dp
+
 private const val PLAYER_DOUBLE_TAP_SEEK_MS = 5_000L
-private const val PLAYER_DOUBLE_TAP_TIMEOUT_MS = 110L
-private const val PLAYER_DOUBLE_TAP_SINGLE_TAP_SUPPRESS_MS = 720L
 
 @Composable
 private fun PlayerChromeScrim(
@@ -520,13 +638,12 @@ private fun PlayerChromeScrim(
 
 @Composable
 private fun PlayerGestureLayer(
-    isChromeVisible: () -> Boolean,
+    isFullscreen: Boolean,
     onTap: () -> Unit,
     onSeekBackward: () -> Unit,
     onSeekForward: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isChromeVisibleState by rememberUpdatedState(isChromeVisible)
     val onTapState by rememberUpdatedState(onTap)
     val onSeekBackwardState by rememberUpdatedState(onSeekBackward)
     val onSeekForwardState by rememberUpdatedState(onSeekForward)
@@ -536,9 +653,8 @@ private fun PlayerGestureLayer(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
-                .pointerInput(Unit) {
+                .pointerInput(isFullscreen) {
                     detectPlayerTapGestures(
-                        isChromeVisible = { isChromeVisibleState() },
                         onTap = { onTapState() },
                         onDoubleTap = { onSeekBackwardState() }
                     )
@@ -548,9 +664,8 @@ private fun PlayerGestureLayer(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
-                .pointerInput(Unit) {
+                .pointerInput(isFullscreen) {
                     detectPlayerTapGestures(
-                        isChromeVisible = { isChromeVisibleState() },
                         onTap = { onTapState() },
                         onDoubleTap = { onSeekForwardState() }
                     )
@@ -565,13 +680,14 @@ private fun PlayerChromeControls(
     displayedPositionMs: Long,
     displayedDurationMs: Long,
     onCollapse: () -> Unit,
-    onQualityClick: () -> Unit,
+    onQualityClick: (() -> Unit)?,
     onFullscreenClick: () -> Unit,
     onPlayPause: () -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     hasPrevious: Boolean,
     hasNext: Boolean,
+    isFullscreen: Boolean,
     modifier: Modifier = Modifier
 ) {
     Box(modifier = modifier) {
@@ -584,32 +700,38 @@ private fun PlayerChromeControls(
         ) {
             ChromeIconButton(
                 iconRes = R.drawable.baseline_arrow_back_24,
-                contentDescription = "Collapse player",
-                onClick = onCollapse,
-                modifier = Modifier.size(32.dp)
+                contentDescription = stringResource(R.string.player_collapse),
+                onClick = onCollapse
             )
             Spacer(modifier = Modifier.weight(1f))
-            ChromeIconButton(
-                iconRes = R.drawable.baseline_settings_24,
-                contentDescription = "Quality settings",
-                onClick = onQualityClick,
-                modifier = Modifier.size(30.dp)
-            )
+            if (onQualityClick != null) {
+                ChromeIconButton(
+                    iconRes = R.drawable.baseline_more_vert_24,
+                    contentDescription = stringResource(R.string.player_quality_settings),
+                    onClick = onQualityClick
+                )
+            }
         }
         Row(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .fillMaxWidth()
-                .padding(horizontal = 98.dp),
+            modifier = if (isFullscreen) {
+                Modifier
+                    .align(Alignment.Center)
+                    .width(248.dp)
+            } else {
+                Modifier
+                    .align(Alignment.Center)
+                    .fillMaxWidth()
+                    .padding(horizontal = 98.dp)
+            },
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             ChromeIconButton(
                 iconRes = R.drawable.baseline_skip_previous_24,
-                contentDescription = "Previous item",
+                contentDescription = stringResource(R.string.player_previous),
                 onClick = onPrevious,
                 enabled = hasPrevious,
-                modifier = Modifier.size(42.dp)
+                iconSize = 32.dp
             )
             ChromeIconButton(
                 iconRes = if (isPlaying) {
@@ -617,23 +739,27 @@ private fun PlayerChromeControls(
                 } else {
                     R.drawable.baseline_play_arrow_24
                 },
-                contentDescription = if (isPlaying) "Pause" else "Play",
+                contentDescription = stringResource(if (isPlaying) R.string.player_pause else R.string.player_play),
                 onClick = onPlayPause,
-                modifier = Modifier.size(48.dp)
+                iconSize = 40.dp
             )
             ChromeIconButton(
                 iconRes = R.drawable.baseline_skip_next_24,
-                contentDescription = "Next item",
+                contentDescription = stringResource(R.string.player_next),
                 onClick = onNext,
                 enabled = hasNext,
-                modifier = Modifier.size(42.dp)
+                iconSize = 32.dp
             )
         }
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                .padding(
+                    start = 18.dp,
+                    end = 18.dp,
+                    bottom = if (isFullscreen) FULLSCREEN_SCRUBBER_HEIGHT + 8.dp else 18.dp
+                ),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -645,23 +771,24 @@ private fun PlayerChromeControls(
             )
             Spacer(modifier = Modifier.weight(1f))
             ChromeIconButton(
-                iconRes = R.drawable.baseline_fullscreen_24,
-                contentDescription = "Fullscreen",
-                onClick = onFullscreenClick,
-                modifier = Modifier.size(30.dp)
+                iconRes = if (isFullscreen) {
+                    R.drawable.baseline_fullscreen_exit_24
+                } else {
+                    R.drawable.baseline_fullscreen_24
+                },
+                contentDescription = stringResource(if (isFullscreen) R.string.player_exit_fullscreen else R.string.player_fullscreen),
+                onClick = onFullscreenClick
             )
         }
     }
 }
 
 private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.detectPlayerTapGestures(
-    isChromeVisible: () -> Boolean,
     onTap: () -> Unit,
     onDoubleTap: () -> Unit
 ) {
     awaitEachGesture {
         val firstDown = awaitFirstDown(requireUnconsumed = false)
-        val wasChromeVisible = isChromeVisible()
         val firstPosition = firstDown.position
         var moved = false
         do {
@@ -676,14 +803,13 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.detectPl
             return@awaitEachGesture
         }
 
-        if (wasChromeVisible) {
-            onTap()
-        }
-
-        val secondDown = withTimeoutOrNull(PLAYER_DOUBLE_TAP_TIMEOUT_MS) {
+        // Wait for the second tap before revealing controls under the user's finger.
+        val secondDown = withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) {
             awaitFirstDown(requireUnconsumed = false)
         }
-        if (secondDown != null) {
+        if (secondDown == null) {
+            onTap()
+        } else {
             val secondPosition = secondDown.position
             var secondMoved = false
             do {
@@ -699,8 +825,6 @@ private suspend fun androidx.compose.ui.input.pointer.PointerInputScope.detectPl
             if (!secondMoved) {
                 onDoubleTap()
             }
-        } else if (!wasChromeVisible) {
-            onTap()
         }
     }
 }
@@ -718,11 +842,13 @@ private fun ChromeIconButton(
     contentDescription: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    iconSize: Dp = 24.dp,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clickable(
                 enabled = enabled,
                 interactionSource = interactionSource,
@@ -734,9 +860,9 @@ private fun ChromeIconButton(
     ) {
         Icon(
             painter = painterResource(iconRes),
-            contentDescription = contentDescription,
+            contentDescription = null,
             tint = Color.White.copy(alpha = if (enabled) 1f else 0.34f),
-            modifier = Modifier.fillMaxSize(0.9f)
+            modifier = Modifier.size(iconSize)
         )
     }
 }
@@ -747,19 +873,21 @@ private fun PlayerVideoProgressTrack(
     mediaDurationProvider: () -> Long,
     showThumb: Boolean,
     enabled: Boolean,
+    isDragging: Boolean,
+    onDraggingChange: (Boolean) -> Unit,
     onSeekTo: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var displayedPositionMs by remember { mutableLongStateOf(mediaPositionProvider().coerceAtLeast(0L)) }
     var displayedDurationMs by remember { mutableLongStateOf(mediaDurationProvider().coerceAtLeast(0L)) }
     var dragPositionMs by remember { mutableLongStateOf(0L) }
-    var isDragging by remember { mutableStateOf(false) }
+    val draggingNow by rememberUpdatedState(isDragging)
     val mediaPositionProviderState by rememberUpdatedState(mediaPositionProvider)
     val mediaDurationProviderState by rememberUpdatedState(mediaDurationProvider)
 
     LaunchedEffect(Unit) {
         while (true) {
-            if (!isDragging) {
+            if (!draggingNow) {
                 displayedPositionMs = mediaPositionProviderState().coerceAtLeast(0L)
                 displayedDurationMs = mediaDurationProviderState().coerceAtLeast(0L)
             }
@@ -767,25 +895,37 @@ private fun PlayerVideoProgressTrack(
         }
     }
 
+    val seekLabel = stringResource(R.string.player_seek_position)
+    val canSeek = enabled && displayedDurationMs > 0L
     PlaybackScrubber(
         positionMs = if (isDragging) dragPositionMs else displayedPositionMs,
         durationMs = displayedDurationMs.takeIf { it > 0 } ?: 1L,
         showThumb = showThumb || isDragging,
-        enabled = enabled,
+        enabled = canSeek,
         onPreviewPosition = { positionMs ->
-            isDragging = true
+            onDraggingChange(true)
             dragPositionMs = positionMs
         },
         onSeekTo = { positionMs ->
             onSeekTo(positionMs)
             dragPositionMs = positionMs
             displayedPositionMs = positionMs
-            isDragging = false
+            onDraggingChange(false)
         },
         onScrubCancel = {
-            isDragging = false
+            onDraggingChange(false)
         },
-        modifier = modifier
+        modifier = modifier.then(
+            if (canSeek) Modifier.semantics {
+                contentDescription = seekLabel
+                val duration = displayedDurationMs.toFloat()
+                progressBarRangeInfo = ProgressBarRangeInfo(displayedPositionMs.toFloat().coerceIn(0f, duration), 0f..duration)
+                setProgress { value ->
+                    onSeekTo(value.coerceIn(0f, duration).toLong())
+                    true
+                }
+            } else Modifier
+        )
     )
 }
 
@@ -794,26 +934,26 @@ private fun SeekFeedbackBadge(
     direction: Int,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        modifier = modifier.size(74.dp),
-        shape = RoundedCornerShape(37.dp),
-        color = Color.Black.copy(alpha = 0.38f)
+    // Keep the badge transparent to taps so repeated seeks reach the gesture layer.
+    Box(
+        modifier = modifier
+            .size(74.dp)
+            .background(Color.Black.copy(alpha = 0.38f), RoundedCornerShape(37.dp)),
+        contentAlignment = Alignment.Center
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = stringResource(
-                    if (direction < 0) {
-                        R.string.player_seek_backward_feedback
-                    } else {
-                        R.string.player_seek_forward_feedback
-                    }
-                ),
-                color = Color.White,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center
-            )
-        }
+        Text(
+            text = stringResource(
+                if (direction < 0) {
+                    R.string.player_seek_backward_feedback
+                } else {
+                    R.string.player_seek_forward_feedback
+                }
+            ),
+            color = Color.White,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center
+        )
     }
 }
 

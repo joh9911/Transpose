@@ -113,7 +113,14 @@ bool renderIstftToInterleaved(
         engine->channelOutput.resize(static_cast<size_t>(outputSamples));
     }
     if (engine->normalization.size() != static_cast<size_t>(outputSamples)) {
-        engine->normalization.resize(static_cast<size_t>(outputSamples));
+        // Fixed window/hop: the overlap weights are independent of audio and channel.
+        engine->normalization.assign(static_cast<size_t>(outputSamples), 0.0f);
+        for (int t = 0; t < numFrames; ++t) {
+            for (int i = 0; i < engine->nFft; ++i) {
+                const float window = engine->synthesisWindow[static_cast<size_t>(i)];
+                engine->normalization[static_cast<size_t>(t * engine->hopLength + i)] += window * window;
+            }
+        }
     }
     std::fill(engine->outputInterleaved.begin(), engine->outputInterleaved.end(), 0.0f);
 
@@ -126,7 +133,6 @@ bool renderIstftToInterleaved(
 
     for (int channel = 0; channel < channelCount; ++channel) {
         std::fill(channelOutput.begin(), channelOutput.end(), 0.0f);
-        std::fill(normalization.begin(), normalization.end(), 0.0f);
 
         for (int t = 0; t < numFrames; ++t) {
             std::fill(engine->freqReal.begin(), engine->freqReal.end(), 0.0f);
@@ -155,7 +161,6 @@ bool renderIstftToInterleaved(
                 const float window = engine->synthesisWindow[static_cast<size_t>(i)];
                 const float sample = (engine->timeDomainFrame[static_cast<size_t>(i)] * invFft) * window;
                 channelOutput[static_cast<size_t>(sampleIndex)] += sample;
-                normalization[static_cast<size_t>(sampleIndex)] += window * window;
             }
         }
 
@@ -323,7 +328,10 @@ Java_com_example_media_audio_VocalRemovalProcessor_nativeApplyVocalConfidenceFil
         return JNI_FALSE;
     }
 
-    const float denom = std::max(1e-6f, confidenceHigh - confidenceLow);
+    // Intentional curve change: interpolate on vocal power ratio, not magnitude ratio.
+    const float low2 = confidenceLow * confidenceLow;
+    const float high2 = confidenceHigh * confidenceHigh;
+    const float denom = std::max(1e-6f, high2 - low2);
     const float sampleRate = static_cast<float>(engine->sampleRate);
     const float nFft = static_cast<float>(engine->nFft);
     const int channelStride = engine->dimF * numFrames;
@@ -342,18 +350,19 @@ Java_com_example_media_audio_VocalRemovalProcessor_nativeApplyVocalConfidenceFil
                 const float vocalR = vocalReal[index];
                 const float vocalI = vocalImag[index];
 
-                const float mixMag = std::sqrt((mixR * mixR) + (mixI * mixI));
-                const float vocalMag = std::sqrt((vocalR * vocalR) + (vocalI * vocalI));
-                const float confidence = mixMag > 1e-6f
-                    ? clampFloat(vocalMag / mixMag, 0.0f, 1.5f)
-                    : 0.0f;
-                const float strength = inVocalBand
-                    ? clampFloat((confidence - confidenceLow) / denom, 0.0f, 1.0f)
-                    : 0.0f;
+                float strength = 0.0f;
+                if (inVocalBand) {
+                    const float mixPow = (mixR * mixR) + (mixI * mixI) + 1e-9f;
+                    const float vocalPow = (vocalR * vocalR) + (vocalI * vocalI);
+                    const float conf2 = vocalPow / mixPow;
+                    strength = clampFloat((conf2 - low2) / denom, 0.0f, 1.0f);
+                }
                 const float attenuation = 1.0f - (maxReduction * strength);
 
-                vocalReal[index] = (mixR - (vocalR * vocalSubtractGain)) * attenuation;
-                vocalImag[index] = (mixI - (vocalI * vocalSubtractGain)) * attenuation;
+                // Return the component to subtract from full-band dry PCM, not a
+                // band-limited instrumental. Preserve frequencies outside dimF.
+                vocalReal[index] = mixR - (mixR - (vocalR * vocalSubtractGain)) * attenuation;
+                vocalImag[index] = mixI - (mixI - (vocalI * vocalSubtractGain)) * attenuation;
             }
         }
     }
@@ -615,27 +624,20 @@ Java_com_example_media_audio_VocalRemovalProcessor_nativeComputeIstftInterval(
                 static_cast<uint16_t>(static_cast<uint8_t>(dryBytes[dryByteIndex])) |
                 (static_cast<uint16_t>(static_cast<uint8_t>(dryBytes[dryByteIndex + 1])) << 8u);
             const int orig = static_cast<int>(static_cast<int16_t>(origPacked));
-            const int modelOut = static_cast<int>(floatToPcm16(engine->outputInterleaved[sourceIndex]));
-
-            const int instrumental =
+            // Keep the removal component unclipped until after dry subtraction and wet mixing.
+            // Clipping the component first distorts cancellation when its magnitude exceeds PCM16.
+            const float modelOut = engine->outputInterleaved[sourceIndex] * kFloatToInt16;
+            const float instrumental =
                 (modelOutputsVocal == JNI_TRUE && modelOutputConvertedToInstrumental != JNI_TRUE)
-                    ? std::clamp(
-                        static_cast<int>(static_cast<float>(orig) - (static_cast<float>(modelOut) * vocalSubtractGain)),
-                        static_cast<int>(std::numeric_limits<int16_t>::min()),
-                        static_cast<int>(std::numeric_limits<int16_t>::max()))
+                    ? static_cast<float>(orig) - modelOut * vocalSubtractGain
                     : modelOut;
-            const int vocal =
+            const float vocal =
                 (modelOutputsVocal == JNI_TRUE && modelOutputConvertedToInstrumental != JNI_TRUE)
                     ? modelOut
-                    : std::clamp(
-                        orig - instrumental,
-                        static_cast<int>(std::numeric_limits<int16_t>::min()),
-                        static_cast<int>(std::numeric_limits<int16_t>::max()));
-            const int target = (vocalOnlyMode == JNI_TRUE) ? vocal : instrumental;
-            const int mixed = std::clamp(
-                static_cast<int>((static_cast<float>(orig) * (1.0f - mix)) + (static_cast<float>(target) * mix)),
-                static_cast<int>(std::numeric_limits<int16_t>::min()),
-                static_cast<int>(std::numeric_limits<int16_t>::max()));
+                    : static_cast<float>(orig) - instrumental;
+            const float target = (vocalOnlyMode == JNI_TRUE) ? vocal : instrumental;
+            const float mixedFloat = static_cast<float>(orig) * (1.0f - mix) + target * mix;
+            const int mixed = static_cast<int>(clampFloat(mixedFloat, -32768.0f, 32767.0f));
             const uint16_t pcm = static_cast<uint16_t>(static_cast<int16_t>(mixed));
             outputBytes[byteIndex++] = static_cast<jbyte>(pcm & 0xFFu);
             outputBytes[byteIndex++] = static_cast<jbyte>((pcm >> 8u) & 0xFFu);
@@ -674,6 +676,24 @@ struct MdxModelEngine {
     std::string outputName;
     int dimF = 0;
     int channels = 4;
+    OrtValue* cachedInput = nullptr;
+    OrtValue* cachedOutput = nullptr;
+    float* cachedInputData = nullptr;
+    float* cachedOutputData = nullptr;
+    int cachedFrames = 0;
+    bool profiling = false;
+
+    void releaseTensors() {
+        if (api != nullptr) {
+            if (cachedInput != nullptr) api->ReleaseValue(cachedInput);
+            if (cachedOutput != nullptr) api->ReleaseValue(cachedOutput);
+        }
+        cachedInput = nullptr;
+        cachedOutput = nullptr;
+        cachedInputData = nullptr;
+        cachedOutputData = nullptr;
+        cachedFrames = 0;
+    }
 
     ~MdxModelEngine() { release(); }
 
@@ -684,7 +704,7 @@ struct MdxModelEngine {
         }
     }
 
-    bool init(const char* modelPath, int threads, int dimFIn, int channelsIn) {
+    bool init(const char* modelPath, int threads, int dimFIn, int channelsIn, const char* profilePrefix = nullptr, int fixedFrames = 0) {
         // Production/default path: XNNPACK CPU NEON kernels. NNAPI experiments
         // showed no useful speedup for current MDX models on the test device.
         constexpr bool kUseNnapiHybrid = false;
@@ -699,13 +719,38 @@ struct MdxModelEngine {
         status = api->CreateSessionOptions(&options);
         if (status != nullptr) { logStatus("CreateSessionOptions", status); return false; }
 
+        if (profilePrefix != nullptr) {
+            status = api->EnableProfiling(options, profilePrefix);
+            if (status != nullptr) {
+                logStatus("EnableProfiling", status);
+                api->ReleaseSessionOptions(options);
+                return false;
+            }
+            profiling = true;
+        }
+
+        // The app always uses T=32. Optional session-only specialization keeps the
+        // model file/weights unchanged while making spatial dimensions visible to EPs.
+        if (fixedFrames > 0) {
+            status = api->AddFreeDimensionOverrideByName(options, "batch_size", 1);
+            if (status == nullptr) status = api->AddFreeDimensionOverrideByName(options, "T", fixedFrames);
+            if (status != nullptr) {
+                logStatus("FixedShape", status);
+                api->ReleaseSessionOptions(options);
+                return false;
+            }
+        }
+        LOGI("ORT_CONFIG version=%s fixedFrames=%d", OrtGetApiBase()->GetVersionString(), fixedFrames);
+
         status = api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL);
         if (status != nullptr) {
             logStatus("SetSessionGraphOptimizationLevel", status);
             api->ReleaseSessionOptions(options);
             return false;
         }
-        status = api->SetIntraOpNumThreads(options, std::max(1, threads));
+        const int selectedXnnpackThreads = std::clamp(threads, 1, 4);
+
+        status = api->SetIntraOpNumThreads(options, selectedXnnpackThreads);
         if (status != nullptr) {
             logStatus("SetIntraOpNumThreads", status);
             api->ReleaseSessionOptions(options);
@@ -717,7 +762,6 @@ struct MdxModelEngine {
             api->ReleaseSessionOptions(options);
             return false;
         }
-
         // NNAPI execution provider is disabled for the default path.
         bool nnapiAttached = false;
         if (kUseNnapiHybrid) {
@@ -742,7 +786,7 @@ struct MdxModelEngine {
         // Try XNNPACK CPU NEON kernels.
         bool xnnpackAttached = false;
         if (!kUseNnapiHybrid) {
-            const std::string threadsValue = std::to_string(std::max(1, threads));
+            const std::string threadsValue = std::to_string(selectedXnnpackThreads);
             const char* xnnpackKeys[] = {"intra_op_num_threads"};
             const char* xnnpackValues[] = {threadsValue.c_str()};
             OrtStatus* xnnpackStatus = api->SessionOptionsAppendExecutionProvider(
@@ -753,7 +797,7 @@ struct MdxModelEngine {
                 api->ReleaseStatus(xnnpackStatus);
             } else {
                 xnnpackAttached = true;
-                LOGI("BACKEND_ATTACH provider=XNNPACK status=attached threads=%d", threads);
+                LOGI("BACKEND_ATTACH provider=XNNPACK status=attached threads=%d", selectedXnnpackThreads);
             }
         } else {
             LOGI("BACKEND_ATTACH provider=XNNPACK status=disabled");
@@ -795,7 +839,22 @@ struct MdxModelEngine {
     }
 
     void release() {
+        releaseTensors();
         if (api != nullptr) {
+            if (session != nullptr && profiling) {
+                OrtAllocator* allocator = nullptr;
+                OrtStatus* status = api->GetAllocatorWithDefaultOptions(&allocator);
+                if (status == nullptr) {
+                    char* profilePath = nullptr;
+                    status = api->SessionEndProfiling(session, allocator, &profilePath);
+                    if (status == nullptr && profilePath != nullptr) {
+                        LOGI("ORT_PROFILE saved=%s", profilePath);
+                        allocator->Free(allocator, profilePath);
+                    }
+                }
+                if (status != nullptr) logStatus("EndProfiling", status);
+            }
+            profiling = false;
             if (session != nullptr) { api->ReleaseSession(session); session = nullptr; }
             if (memoryInfo != nullptr) { api->ReleaseMemoryInfo(memoryInfo); memoryInfo = nullptr; }
             if (env != nullptr) { api->ReleaseEnv(env); env = nullptr; }
@@ -804,41 +863,40 @@ struct MdxModelEngine {
     }
 
     bool run(float* inputData, float* outputData, int frames) {
-        if (session == nullptr || memoryInfo == nullptr || api == nullptr) return false;
+        if (session == nullptr || memoryInfo == nullptr || api == nullptr ||
+            inputData == nullptr || outputData == nullptr || frames <= 0) return false;
 
-        const std::int64_t shape[4] = {1, channels, dimF, frames};
-        const size_t elementCount = static_cast<size_t>(channels) *
-                                    static_cast<size_t>(dimF) *
-                                    static_cast<size_t>(frames);
-
-        OrtValue* inputValue = nullptr;
-        OrtStatus* status = api->CreateTensorWithDataAsOrtValue(
-            memoryInfo, inputData, elementCount * sizeof(float),
-            shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputValue);
-        if (status != nullptr) { logStatus("CreateTensorInput", status); return false; }
-
+        if (cachedInputData != inputData || cachedOutputData != outputData || cachedFrames != frames) {
+            releaseTensors();
+            const std::int64_t shape[4] = {1, channels, dimF, frames};
+            const size_t bytes = static_cast<size_t>(channels) * dimF * frames * sizeof(float);
+            OrtStatus* status = api->CreateTensorWithDataAsOrtValue(
+                memoryInfo, inputData, bytes, shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &cachedInput);
+            if (status != nullptr) {
+                logStatus("CreateTensorInput", status);
+                releaseTensors();
+                return false;
+            }
+            status = api->CreateTensorWithDataAsOrtValue(
+                memoryInfo, outputData, bytes, shape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &cachedOutput);
+            if (status != nullptr) {
+                logStatus("CreateTensorOutput", status);
+                releaseTensors();
+                return false;
+            }
+            cachedInputData = inputData;
+            cachedOutputData = outputData;
+            cachedFrames = frames;
+        }
         const char* inNames[] = {inputName.c_str()};
         const char* outNames[] = {outputName.c_str()};
-        OrtValue* outputValue = nullptr;
-
-        status = api->Run(session, nullptr, inNames, &inputValue, 1, outNames, 1, &outputValue);
-        api->ReleaseValue(inputValue);
+        // ORT writes directly into the caller-owned buffer; no intermediate output copy.
+        OrtStatus* status = api->Run(session, nullptr, inNames, &cachedInput, 1, outNames, 1, &cachedOutput);
         if (status != nullptr) {
             logStatus("Run", status);
-            if (outputValue != nullptr) api->ReleaseValue(outputValue);
+            releaseTensors();
             return false;
         }
-
-        float* result = nullptr;
-        status = api->GetTensorMutableData(outputValue, reinterpret_cast<void**>(&result));
-        if (status != nullptr || result == nullptr) {
-            if (status != nullptr) logStatus("GetTensorData", status);
-            if (outputValue != nullptr) api->ReleaseValue(outputValue);
-            return false;
-        }
-
-        std::memcpy(outputData, result, elementCount * sizeof(float));
-        api->ReleaseValue(outputValue);
         return true;
     }
 
@@ -928,13 +986,15 @@ extern "C" {
 
 JNIEXPORT jlong JNICALL
 Java_com_example_media_audio_VocalRemovalProcessor_nativeInitMdxModel(
-    JNIEnv* env, jobject, jstring modelPath, jint threads, jint dimF, jint channels) {
+    JNIEnv* env, jobject, jstring modelPath, jint threads, jint dimF, jint channels, jstring profilePrefix, jint fixedFrames) {
     if (modelPath == nullptr) return 0;
     const char* path = env->GetStringUTFChars(modelPath, nullptr);
     if (path == nullptr) return 0;
     auto engine = std::make_unique<MdxModelEngine>();
+    const char* prefix = profilePrefix == nullptr ? nullptr : env->GetStringUTFChars(profilePrefix, nullptr);
     const bool ok = engine->init(path, static_cast<int>(threads),
-                                 static_cast<int>(dimF), static_cast<int>(channels));
+                                 static_cast<int>(dimF), static_cast<int>(channels), prefix, static_cast<int>(fixedFrames));
+    if (prefix != nullptr) env->ReleaseStringUTFChars(profilePrefix, prefix);
     env->ReleaseStringUTFChars(modelPath, path);
     if (!ok) return 0;
     return reinterpret_cast<jlong>(engine.release());
