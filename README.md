@@ -1,6 +1,122 @@
-# Transpose — 현재 구조
+# Transpose - YouTube Pitch Changer & Vocal Remover for Android
 
-갱신일: 2026-12-13. 기준: `feature/audio-video-mode-planning`, HEAD `7aab494`와 현재 미커밋 변경.
+A real-time mobile YouTube pitch changer, vocal remover, reverb, EQ, and audio effects app for Android.
+
+Transpose is an open-source Android mobile app that lets you change the key of YouTube videos, remove vocals, isolate vocals, add reverb, apply filters, and adjust equalizer settings directly during playback.
+
+Use it as a YouTube pitch shifter, karaoke practice app, vocal remover, MR/backing track helper, or real-time audio effects player.
+
+No export. No conversion. No separate audio editor.
+
+[한국어 소개](#한국어-소개) · [개발 가이드](#개발-가이드)
+
+## Download
+
+[![Latest release](https://img.shields.io/github/v/release/joh9911/Transpose?include_prereleases)](https://github.com/joh9911/Transpose/releases/latest)
+![Total downloads](https://img.shields.io/github/downloads/joh9911/Transpose/total)
+
+Download the latest APK from [GitHub Releases](https://github.com/joh9911/Transpose/releases).
+
+Want the same real-time audio effects on desktop? Install [Transpose Live from the Chrome Web Store](https://chromewebstore.google.com/detail/transpose-live-real-time/kieeaonfgnemfoimiiighmmajeihggcj).
+
+## Screenshots
+
+| Playing | Audio Effects | Channel |
+|:-------:|:-------------:|:-------:|
+| <img src="assets/playing.jpeg" alt="YouTube playback in Transpose" width="100%"> | <img src="assets/audio-effect.jpeg" alt="Real-time audio effects panel" width="100%"> | <img src="assets/channel.jpeg" alt="Channel and video browsing" width="100%"> |
+
+## Main Feature
+
+### Real-Time Audio Effects for YouTube
+
+Apply audio effects while playing YouTube videos:
+
+- Pitch control
+- Real-time vocal removal
+- Vocal-only listening mode
+- Reverb
+- Reverb+
+- Filter
+- Chorus
+- Equalizer
+
+Real-time vocal removal is available on supported 64-bit devices. It works while the app is visible on screen and automatically turns off in the background to keep playback stable.
+
+## Use Cases
+
+Transpose can be used for:
+
+- Changing the key of YouTube songs for singing practice
+- Lowering or raising pitch for karaoke and cover practice
+- Removing vocals from YouTube videos
+- Listening to vocal-only tracks with vocal isolation
+- Creating an MR-like backing track during playback
+- Adding reverb and EQ to YouTube music
+- Practicing songs without exporting or converting audio
+- Real-time audio effects for musicians, singers, and language learners
+
+## Supported Devices
+
+- Android 7.1 or later
+- ARM64 Android device recommended
+- Real-time vocal removal is available on supported 64-bit devices
+- Recent mid-range or flagship devices are recommended for stable real-time vocal processing
+
+Basic playback and general audio effects are lighter than vocal removal. Vocal removal is the most CPU-intensive feature and may vary depending on CPU performance, thermal state, and current system load.
+
+## License
+
+This project is licensed under the GPL-3.0 license. See the `LICENSE` file for details.
+
+## Disclaimer
+
+This project is not affiliated with, endorsed by, or sponsored by YouTube or any of its affiliates or subsidiaries. All trademarks and intellectual property rights belong to their respective owners.
+
+## Contact
+
+Sungmin Joh - joh99111@gmail.com
+
+## 한국어 소개
+
+### Transpose - 유튜브 음정(키, 피치) 변경 & 보컬 제거 모바일 어플리케이션
+
+YouTube 영상을 보면서 피치, 보컬, 리버브, EQ를 실시간으로 조절해보세요.
+
+Transpose는 유튜브 영상을 재생하면서 실시간으로 피치 변경, 키 조절, 보컬 제거, 보컬 분리, 리버브, EQ, 필터를 적용할 수 있는 오픈소스 안드로이드 앱입니다.
+
+노래 연습, 커버 연습, MR 만들기, 반주 만들기, 보컬만 듣기, 유튜브 음정 변경, 유튜브 키 낮추기/올리기 용도로 사용할 수 있습니다.
+
+내보내기나 변환 없이, 별도의 오디오 편집기 없이, 재생 중 바로 오디오 효과를 조절할 수 있습니다.
+
+[최신 APK 다운로드](https://github.com/joh9911/Transpose/releases/latest)
+
+### 사용 예시
+
+Transpose는 이런 용도로 사용할 수 있습니다.
+
+- 유튜브 노래의 키를 낮추거나 올리기
+- 노래 연습, 커버 연습, 보컬 연습
+- 유튜브 영상에서 보컬 제거
+- 보컬만 분리해서 듣기
+- MR처럼 반주 중심으로 듣기
+- 유튜브 음악에 리버브, EQ, 필터 적용
+- 오디오 파일 변환 없이 실시간으로 효과 적용
+- 가수, 보컬 트레이너, 악기 연주자, 노래 연습용 앱
+
+### 지원 기기
+
+- Android 7.1 이상
+- ARM64 Android 기기 권장
+- 실시간 보컬 제거는 지원되는 64비트 기기에서 사용 가능
+- 안정적인 실시간 보컬 처리를 위해 최근 중급기 이상 또는 플래그십 기기 권장
+
+일반 재생과 기본 음향 효과는 보컬 제거보다 가볍습니다. 보컬 제거는 가장 CPU 사용량이 높은 기능이며, CPU 성능, 발열 상태, 현재 시스템 부하에 따라 품질과 안정성이 달라질 수 있습니다.
+
+---
+
+## 개발 가이드
+
+갱신일: 2026-12-13. 기준 버전은 `v1.3.1`이다.
 
 이 문서는 앞으로의 작업을 위한 구조·실행 경로 지도다. 모든 파일의 모든 분기를 검증한 감사 보고서는 아니다. 전체 모듈과 소스 목록을 확인하고 주요 진입점, 의존성, 상태 전달, 데이터 접근, 재생 및 DSP 경로를 추적했다. 벤더 구현 전체, 모델 정확도, 실제 기기 음질·동기화는 검증 범위 밖이다.
 
@@ -47,7 +163,7 @@ Home은 국가별 목록을 배치로 조회하고 추천/분류별 목록을 �
 
 Library는 Room 개인 목록과 MediaStore 파일을 다루며 파일 삭제 권한 복구 흐름도 갖는다. Convert는 파일 내보내기 화면이 아니라 singleton `AudioEffectsManager`를 조절하는 실시간 효과 화면이다. 검색·채널·목록 상세·설정은 `core/ui`에서 여러 탭에 재사용된다.
 
-현재 미커밋 변경에서 `PlayerMode` enum은 AUDIO/VIDEO를 유지하지만 `defaultPlayerMode()`와 `supportedPlayerModes()`는 VIDEO만 반환하고, 플레이어 시트도 VIDEO를 직접 사용한다. 따라서 AUDIO 전환이 실제 제공되는 상태라고 가정하면 안 된다.
+`PlayerMode` enum은 AUDIO/VIDEO를 유지하지만 `defaultPlayerMode()`와 `supportedPlayerModes()`는 VIDEO만 반환하고, 플레이어 시트도 VIDEO를 직접 사용한다. 따라서 AUDIO 전환이 실제 제공되는 상태라고 가정하면 안 된다.
 
 전체화면 버튼은 MainScreen의 회전 요청 상태를 변경한다. 플레이어의 전체화면 레이아웃은 요청값이 아니라 LocalConfiguration의 실제 가로 방향을 기준으로 적용한다. MainActivity는 orientation/screenSize 변경을 직접 처리해 회전 중 Activity와 PlayerView 재생성을 피한다. 시스템 회전 애니메이션 자체는 Android가 담당한다. 전체화면 하단 탐색 영역과 나가기 버튼은 겹치지 않도록 분리한다. 일반 화면과 전체화면 모두 시스템의 더블 탭 판정 시간 안에 두 번째 탭이 없을 때만 단일 탭으로 컨트롤을 표시하거나 숨긴다. 좌우 더블 탭은 컨트롤을 숨기고 ±5초 탐색 표시만 마지막 탐색부터 650ms 동안 유지한다. 탐색 표시 위의 연속 탭도 영상의 제스처 영역에서 처리한다. 진행 바를 드래그하는 동안에는 자동 숨김을 멈추고, 손을 놓으면 접근성 설정을 반영한 표시 시간을 새로 센다. 숨은 컨트롤 표시와 재생 위치 조절은 접근성 동작으로도 제공한다. 상세 목록의 위치는 같은 항목의 전체화면 왕복 시 복원하며, 재생목록 버튼은 상세 목록 아래에 별도 공간을 사용한다. 화질 메뉴는 영상 상세 정보가 준비된 원격 항목에 표시한다.
 
@@ -114,7 +230,7 @@ native 효과 체인에는 Signalsmith stretch, Chorus, Reverb+, Reverb, Tone fi
 - 모델 로드와 추론은 별도 single-thread executor에서 수행한다. 입출력 ring buffer, generation 번호, 처리 종료 대기, 유휴 세션 해제 경로가 있다.
 - 상태는 `BYPASS → WARMUP → ACTIVE`, 출력 부족 시 `STARVED`다. 활성화 준비·버퍼 고갈 중에는 원음 노출 대신 fade 후 무음을 출력한다. 따라서 활성화 직후 무음과 모델 실패 후 무음을 구분해야 한다.
 - JNI 기본 경로는 NNAPI를 끄고 XNNPACK 연결을 시도한다. 현재 native는 XNNPACK 연결 실패 후에도 세션 생성을 계속한다. Kotlin 로그의 `cpuFallback=disabled`만으로 CPU fallback 금지를 단정할 수 없다.
-- 현재 미커밋 변경에는 XNNPACK 스레드 수 설정, PerformanceHint, 처리 단계별 p50/p95/p99 통계, 발열 정책이 포함된다.
+- 보컬 제거 처리에는 XNNPACK 스레드 수 설정, PerformanceHint, 처리 단계별 p50/p95/p99 통계, 발열 정책이 포함된다.
 - 발열 정책은 Normal/Warm/Hot/Severe와 히스테리시스를 사용한다. Hot에서는 confidence filter를 줄이고 다음 세션 스레드 수를 낮추며, Severe에서는 manager callback으로 보컬 제거를 끈다.
 - Activity 백그라운드 전환으로 보컬 제거를 자동 해제한다. Severe 발열에 의한 중단은 유지한다. 최근 앱 목록에서 제거 시 MediaService가 재생을 중지하는 정책은 별개다.
 - confidence filter는 반주가 아니라 원음에서 차감할 성분을 반환한다. 모델 범위 밖 고음역은 원음에서 유지되며, native 정상 경로는 float 차감·wet 혼합 후 마지막에 PCM16으로 변환한다. Kotlin 비상 fallback은 기존 PCM16 중간 경로다.
