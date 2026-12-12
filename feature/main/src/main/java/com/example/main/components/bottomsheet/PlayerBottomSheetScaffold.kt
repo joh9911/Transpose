@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.BottomSheetScaffold
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.SheetState
@@ -25,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.trace
 import com.example.main.MainViewModel
@@ -52,6 +54,8 @@ fun PlayerBottomSheetScaffold(
     mainViewModel: MainViewModel,
     searchBarState: SearchBarState,
     bottomSheetOffset: () -> Float,
+    isFullscreen: Boolean,
+    onFullscreenChange: (Boolean) -> Unit,
     onNavigateToChannelScreen: (String) -> Unit,
     isLocalSearchActive: Boolean,
     onStopPlayback: () -> Unit,
@@ -67,7 +71,7 @@ fun PlayerBottomSheetScaffold(
     val navigationBarHeight = with(density) {
         WindowInsets.navigationBars.getBottom(density).toDp()
     }
-    val searchBarOpenedSheetPeekHeight = remember {
+    val searchBarOpenedSheetPeekHeight = remember(navigationBarHeight) {
         navigationBarHeight + 56.dp
     }
 
@@ -76,21 +80,32 @@ fun PlayerBottomSheetScaffold(
     )
     var isSheetSwipeEnabled by remember { mutableStateOf(true) }
 
-    val sheetPeekHeight = remember(bottomSheetState.currentValue, searchBarState, isLocalSearchActive) {
-        when (bottomSheetState.currentValue) {
-            SheetValue.Hidden -> 1.dp
-            else -> if (searchBarState == SearchBarState.CLOSED && !isLocalSearchActive) {
-                searchBarClosedSheetPeekHeight
-            } else {
-                searchBarOpenedSheetPeekHeight
+    val sheetPeekHeight = remember(
+        bottomSheetState.currentValue,
+        searchBarState,
+        isLocalSearchActive,
+        isFullscreen,
+        searchBarClosedSheetPeekHeight,
+        searchBarOpenedSheetPeekHeight
+    ) {
+        if (isFullscreen) {
+            1.dp
+        } else {
+            when (bottomSheetState.currentValue) {
+                SheetValue.Hidden -> 1.dp
+                else -> if (searchBarState == SearchBarState.CLOSED && !isLocalSearchActive) {
+                    searchBarClosedSheetPeekHeight
+                } else {
+                    searchBarOpenedSheetPeekHeight
+                }
             }
         }
     }
 
-    val scaffoldBottomPadding by remember {
+    val scaffoldBottomPadding by remember(isFullscreen, isLocalSearchActive, bottomSheetOffset) {
         derivedStateOf {
             val currentOffset = bottomSheetOffset()
-            if (isLocalSearchActive) {
+            if (isFullscreen || isLocalSearchActive) {
                 0.dp
             } else {
                 when {
@@ -122,7 +137,8 @@ fun PlayerBottomSheetScaffold(
     }
 
     BottomSheetScaffold(
-        sheetContainerColor = Color.White,
+        sheetContainerColor = if (isFullscreen) Color.Black else Color.White,
+        sheetMaxWidth = if (isFullscreen) Dp.Unspecified else BottomSheetDefaults.SheetMaxWidth,
         scaffoldState = scaffoldState,
         modifier = Modifier
             .onGloballyPositioned { coordinates ->
@@ -136,6 +152,8 @@ fun PlayerBottomSheetScaffold(
                 mainViewModel = mainViewModel,
                 bottomSheetState = bottomSheetState,
                 bottomSheetOffset = bottomSheetOffset,
+                isFullscreen = isFullscreen,
+                onFullscreenChange = onFullscreenChange,
                 onNavigateToChannelScreen = onNavigateToChannelScreen,
                 onVideoDetailTouchActiveChanged = { isActive ->
                     isSheetSwipeEnabled = !isActive
@@ -145,17 +163,21 @@ fun PlayerBottomSheetScaffold(
         sheetShape = RectangleShape,
         sheetPeekHeight = sheetPeekHeight,
         topBar = {
-            Box {
-                topAppBar?.invoke()
-                Box(modifier = Modifier.matchParentSize().scrimOverlay(bottomSheetOffset))
+            if (!isFullscreen) {
+                Box {
+                    topAppBar?.invoke()
+                    Box(modifier = Modifier.matchParentSize().scrimOverlay(bottomSheetOffset))
+                }
             }
         },
-        sheetSwipeEnabled = isSheetSwipeEnabled,
+        sheetSwipeEnabled = !isFullscreen && isSheetSwipeEnabled,
         sheetDragHandle = null,
     ) { playerBottomSheetInnerPadding ->
         Box {
             content(playerBottomSheetInnerPadding)
-            Box(modifier = Modifier.fillMaxSize().scrimOverlay(bottomSheetOffset))
+            if (!isFullscreen) {
+                Box(modifier = Modifier.fillMaxSize().scrimOverlay(bottomSheetOffset))
+            }
         }
     }
 }

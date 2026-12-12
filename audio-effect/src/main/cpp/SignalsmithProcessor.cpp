@@ -200,6 +200,15 @@ public:
     void flush() {
         stretch_.reset();
         outputFrameRemainder_ = 0.0;
+        // A seek starts a new timeline. Keep settings, discard delayed samples.
+        chorusEffect_->reset();
+        reverbPlusEffect_.reset();
+        clearReverbHistory();
+        outputLimiter_->reset();
+        for (auto& filter : toneFiltersL_) filter.reset();
+        for (auto& filter : toneFiltersR_) filter.reset();
+        for (auto& filter : eqFiltersL_) filter.reset();
+        for (auto& filter : eqFiltersR_) filter.reset();
         LOGD("flush");
     }
 
@@ -380,6 +389,14 @@ private:
         if (static_cast<int>(effectOutputR_.size()) < outputFrames) effectOutputR_.resize(outputFrames);
     }
 
+    void clearReverbHistory() {
+        if (!reverbHistoryPending_) return;
+        // This Signalsmith version's reset() omits delay4. Reapplying the
+        // existing configuration also clears that final delay line.
+        reverbEffect_->configure();
+        reverbHistoryPending_ = false;
+    }
+
     void applyEffects(int frames) {
         float* effectInPtrs[2] = {effectsBufferLeft_.data(), effectsBufferRight_.data()};
         float* effectOutPtrs[2] = {effectOutputL_.data(), effectOutputR_.data()};
@@ -400,6 +417,7 @@ private:
                 chorusWetCurrent_,
                 chorusTargetWet
             );
+            if (!isWetActive(chorusWetCurrent_, chorusTargetWet)) chorusEffect_->reset();
         }
 
         const float reverbPlusTargetWet = reverbPlusWetTarget_.load(std::memory_order_relaxed);
@@ -421,6 +439,8 @@ private:
                 reverbPlusWetCurrent_,
                 reverbPlusTargetWet
             );
+            // Clear delay lines on the processing thread, once the fade-out is over.
+            if (!isWetActive(reverbPlusWetCurrent_, reverbPlusTargetWet)) reverbPlusEffect_.reset();
         }
 
         const float reverbTargetWet = reverbWetTarget_.load(std::memory_order_relaxed);
@@ -438,6 +458,7 @@ private:
             reverbEffect_->highDampRate = reverbHighDampRate_.load(std::memory_order_relaxed);
 
             reverbEffect_->process(effectInPtrs, effectOutPtrs, frames);
+            reverbHistoryPending_ = true;
             mixEffectOutputWithWet(
                 effectOutputL_.data(),
                 effectOutputR_.data(),
@@ -445,6 +466,7 @@ private:
                 reverbWetCurrent_,
                 reverbTargetWet
             );
+            if (!isWetActive(reverbWetCurrent_, reverbTargetWet)) clearReverbHistory();
         }
 
         const float toneTargetWet = toneFilterWetTarget_.load(std::memory_order_relaxed);
@@ -484,6 +506,10 @@ private:
                 toneFilterWetCurrent_,
                 toneTargetWet
             );
+            if (!isWetActive(toneFilterWetCurrent_, toneTargetWet)) {
+                for (auto& filter : toneFiltersL_) filter.reset();
+                for (auto& filter : toneFiltersR_) filter.reset();
+            }
         }
 
         const float eqTargetWet = eqWetTarget_.load(std::memory_order_relaxed);
@@ -506,6 +532,10 @@ private:
                 eqWetCurrent_,
                 eqTargetWet
             );
+            if (!isWetActive(eqWetCurrent_, eqTargetWet)) {
+                for (auto& filter : eqFiltersL_) filter.reset();
+                for (auto& filter : eqFiltersR_) filter.reset();
+            }
         }
 
         if (outputLimiter_) {
@@ -604,6 +634,7 @@ private:
     std::unique_ptr<signalsmith::basics::ChorusFloat> chorusEffect_;
     ReverbPlusEffect reverbPlusEffect_;
     std::unique_ptr<signalsmith::basics::ReverbFloat> reverbEffect_;
+    bool reverbHistoryPending_ = false;
     std::unique_ptr<signalsmith::basics::LimiterFloat> outputLimiter_;
 
     std::atomic<bool> chorusEnabled_;

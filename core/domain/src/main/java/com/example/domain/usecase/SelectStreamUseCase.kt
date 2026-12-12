@@ -2,78 +2,81 @@ package com.example.domain.usecase
 
 import com.example.domain.model.preferences.AudioQuality
 import com.example.domain.model.preferences.VideoQuality
-import org.schabi.newpipe.extractor.stream.AudioStream
+import com.example.domain.model.youtube.video_detail.VideoDetail
+import org.schabi.newpipe.extractor.services.youtube.dashmanifestcreators.YoutubeProgressiveDashManifestCreator
+import org.schabi.newpipe.extractor.stream.Stream
 import org.schabi.newpipe.extractor.stream.VideoStream
 import kotlin.math.abs
 
 class SelectStreamUseCase {
 
     data class SelectedStreams(
-        val videoStream: VideoStream?,
-        val audioStream: AudioStream?,
-        val useProgressiveSource: Boolean
+        val videoUrl: String,
+        val quality: VideoQuality,
+        val separateAudio: SeparateAudio? = null
     )
 
+    data class SeparateAudio(val url: String, val manifests: DashManifests?)
+    data class DashManifests(val video: String, val audio: String)
+
     fun selectStreams(
-        videoStreams: List<VideoStream>?,
-        audioStreams: List<AudioStream>?,
+        detail: VideoDetail,
         videoQuality: VideoQuality,
         audioQuality: AudioQuality
-    ): SelectedStreams {
-        if (videoQuality.isAuto) {
-            // AUTO일 때도 오디오 스트림은 선택
-            val selectedAudio = selectAudioStream(audioStreams, audioQuality)
-            return SelectedStreams(
-                videoStream = null,
-                audioStream = selectedAudio,  // ← 오디오는 선택!
-                useProgressiveSource = true
-            )
+    ): SelectedStreams? {
+        val combined = detail.videoStreams.orEmpty().filter { it.hasUrl() && !it.isVideoOnly }
+        val progressive = closestVideo(combined, videoQuality)?.let {
+            SelectedStreams(it.content, it.qualitySetting())
         }
+        if (videoQuality.isAuto && progressive != null) return progressive
 
-        val selectedVideo = selectVideoStream(videoStreams, videoQuality)
-        val selectedAudio = selectAudioStream(audioStreams, audioQuality)
+        // Match the usual combined stream resolution when AUTO only has split tracks.
+        val target = if (videoQuality.isAuto) VideoQuality.P360 else videoQuality
+        val videos = detail.videoOnlyStreams.orEmpty().filter { it.hasUrl() && it.isVideoOnly }
+        val video = videos.find { it.itag == target.itag } ?: closestVideo(videos, target)
+            ?: return progressive
+        val audios = detail.audioOnlyStreams.orEmpty().filter { it.hasUrl() }
+        val audio = audios.find { it.itag == audioQuality.itag }
+            ?: audios.find { it.itag == AudioQuality.MEDIUM.itag }
+            ?: audios.firstOrNull()
+            ?: return progressive
 
-        return SelectedStreams(
-            videoStream = selectedVideo,
-            audioStream = selectedAudio,
-            useProgressiveSource = false
+        val manifests = try {
+            DashManifests(video.manifest(detail.duration), audio.manifest(detail.duration))
+        } catch (e: Exception) {
+            // Without index metadata Media3 can still read the two direct URLs.
+            if (progressive != null) return progressive
+            null
+        }
+        return SelectedStreams(video.content, video.qualitySetting(), SeparateAudio(audio.content, manifests))
+    }
+
+    private fun Stream.hasUrl() = isUrl && content.isNotBlank()
+
+    private fun Stream.manifest(duration: Long): String =
+        YoutubeProgressiveDashManifestCreator.fromProgressiveStreamingUrl(
+            content, requireNotNull(itagItem), duration
         )
+
+    private fun closestVideo(streams: List<VideoStream>, quality: VideoQuality): VideoStream? {
+        val target = quality.height ?: return streams.firstOrNull()
+        return streams.minByOrNull { stream ->
+            val height = stream.resolutionHeight()
+            if (height > 0) abs(height - target) else Int.MAX_VALUE
+        }
     }
 
-    private fun selectVideoStream(
-        streams: List<VideoStream>?,
-        preferredQuality: VideoQuality
-    ): VideoStream? {
-        if (streams.isNullOrEmpty()) return null
-
-        val targetItag = preferredQuality.itag ?: return null
-
-        return streams.find { it.itag == targetItag }
-            ?: findClosestQuality(streams, preferredQuality)
+    private fun VideoStream.resolutionHeight(): Int {
+        if (height > 0) return height
+        return resolutionPattern.find(getResolution().orEmpty())?.groupValues?.get(1)?.toIntOrNull()
+            ?: resolutionPattern.find(getQuality().orEmpty())?.groupValues?.get(1)?.toIntOrNull()
+            ?: 0
     }
 
-    private fun findClosestQuality(
-        streams: List<VideoStream>,
-        preferredQuality: VideoQuality
-    ): VideoStream? {
-        val targetHeight = preferredQuality.height ?: return streams.firstOrNull()
-
-        return streams
-            .filter { it.isVideoOnly }
-            .minByOrNull { stream ->
-                val streamHeight = stream.height
-                abs(streamHeight - targetHeight)
-            }
+    private fun VideoStream.qualitySetting(): VideoQuality {
+        val pixels = resolutionHeight()
+        return VideoQuality.entries.firstOrNull { it.height == pixels } ?: VideoQuality.AUTO
     }
 
-    private fun selectAudioStream(
-        streams: List<AudioStream>?,
-        preferredQuality: AudioQuality
-    ): AudioStream? {
-        if (streams.isNullOrEmpty()) return null
-
-        return streams.find { it.itag == preferredQuality.itag }
-            ?: streams.find { it.itag == AudioQuality.MEDIUM.itag }
-            ?: streams.firstOrNull()
-    }
+    private val resolutionPattern = Regex("(\\d{3,4})p")
 }

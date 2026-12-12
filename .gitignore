@@ -20,6 +20,7 @@ benchmark-results/
 
 # Local release artifacts
 releases/
+/release/*.apk
 
 # Android Studio Navigation editor temp files
 .navigation/
@@ -146,6 +147,7 @@ thumbs.db
 superpowered-sdk/
 
 # Claude Code / AI assistant files
+/.omo/
 .sisyphus/
 .claude/
 *.claude

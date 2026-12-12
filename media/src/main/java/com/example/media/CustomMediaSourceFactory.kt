@@ -2,9 +2,7 @@ package com.example.media
 
 import android.content.Context
 import android.net.Uri
-import android.os.Bundle
 import androidx.annotation.OptIn
-import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
@@ -24,11 +22,8 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
-import com.example.domain.model.preferences.VideoQuality
 import com.example.util.Logger
-import java.io.ByteArrayInputStream
 import java.io.File
-import java.nio.charset.StandardCharsets
 
 @OptIn(UnstableApi::class)
 class CustomMediaSourceFactory(
@@ -105,164 +100,44 @@ class CustomMediaSourceFactory(
                 .createMediaSource(mediaItem)
         }
 
-        // extras에 "videoUrl", "audioUrl"가 들어있다면 각각 사용
-        val extras: Bundle? = mediaItem.mediaMetadata.extras
-
-        val videoQualityName = extras?.getString("videoQuality")
-        val videoQuality = videoQualityName?.let {
-            try {
-                VideoQuality.valueOf(it)
-            } catch (e: IllegalArgumentException) {
-                VideoQuality.AUTO
-            }
-        } ?: VideoQuality.AUTO
-
-        if (videoQuality.isAuto) {
-            Logger.d("CustomMediaSourceFactory: Using Progressive source (AUTO quality)")
+        val extras = mediaItem.mediaMetadata.extras
+        val audioUrl = extras?.getString("audioUrl")
+        if (audioUrl.isNullOrBlank()) {
+            Logger.d("Using combined stream for ${mediaItem.mediaId}")
             return ProgressiveMediaSource.Factory(DefaultHttpDataSource.Factory())
                 .createMediaSource(mediaItem)
         }
 
-        Logger.d("CustomMediaSourceFactory: Using DASH source (${videoQuality.displayName})")
-
-        val videoManifestString = extras?.getString("videoManifestString")
-        val audioManifestString = extras?.getString("audioManifestString")
-
-        val videoUri = extras?.getString("videoUrl")
-        val audioUri = extras?.getString("audioUrl")
-        Logger.d("CustomMediaSourceFactory.createMediaSource: videoUri: $videoUri, audioUri: $audioUri")
-
-
-        val mediaSourceList = mutableListOf<MediaSource>()
-
-        val videoMediaItem = MediaItem.Builder()
-            .setUri(videoUri?.toUri())
-            .setMediaId(mediaItem.mediaId)
-            .setMediaMetadata(mediaItem.mediaMetadata)
-            .build()
-
-        val audioMediaItem = MediaItem.Builder()
-            .setUri(audioUri?.toUri())
-            .setMediaId(mediaItem.mediaId)
-            .setMediaMetadata(mediaItem.mediaMetadata)
-            .build()
-
-        Logger.d("CustomMediaSourceFactory videoMediaItem: ${videoMediaItem.mediaId}, audioMediaItem: ${audioMediaItem.mediaId}")
-
-        val videoMediaSource = try {
-            Logger.d("Creating video media source with:")
-            Logger.d("  - videoManifestString: ${videoManifestString?.take(200)}...")
-            Logger.d("  - videoUri: ${videoMediaItem.localConfiguration?.uri}")
-
-            val manifest = createDashManifest(videoManifestString, null)
-            Logger.d("Video manifest created successfully")
-            val source = DashMediaSource.Factory(
-                defaultDashChunkSourceFactory!!,
-                cacheFactory
-            ).createMediaSource(manifest, videoMediaItem)
-//             youtubeDashMediaSource?.createMediaSource(manifest, videoMediaItem)
-            Logger.d("Video media source created: $source")
-            source
-        } catch (e: Exception) {
-            Logger.e(
-                "CustomMediaSourceFactory.createMediaSource: Failed to create video media source",
-                e
-            )
-            Logger.d("Exception type: ${e.javaClass.simpleName}")
-            Logger.d("Exception message: ${e.message}")
-            throw RuntimeException("Failed to create video media source", e)
-        }
-        val audioMediaSource = if (!audioManifestString.isNullOrEmpty()) {
+        val audioItem = mediaItem.buildUpon().setUri(audioUrl).build()
+        val videoXml = extras.getString("videoManifestString")
+        val audioXml = extras.getString("audioManifestString")
+        if (!videoXml.isNullOrBlank() && !audioXml.isNullOrBlank()) {
             try {
-                Logger.d("Creating audio media source with:")
-                Logger.d("  - audioManifestString: ${audioManifestString.take(200)}...")
-                Logger.d("  - audioUri: ${audioMediaItem.localConfiguration?.uri}")
-
-                val manifest = createDashManifest(audioManifestString, null)
-                Logger.d("Audio manifest created successfully")
-
-                val source = DashMediaSource.Factory(
-                    defaultDashChunkSourceFactory!!,
-                    cacheFactory
-                ).createMediaSource(manifest, audioMediaItem)
-
-                Logger.d("Audio media source created: $source")
-                source
-            } catch (e: Exception) {
-                Logger.e(
-                    "CustomMediaSourceFactory.createMediaSource: Failed to create audio media source",
-                    e
+                val videoManifest = parseManifest(videoXml)
+                val audioManifest = parseManifest(audioXml)
+                val factory = DashMediaSource.Factory(defaultDashChunkSourceFactory!!, cacheFactory)
+                Logger.d("Using DASH for ${mediaItem.mediaId} quality=${extras.getString("videoQuality")}")
+                return MergingMediaSource(
+                    true,
+                    factory.createMediaSource(videoManifest, mediaItem),
+                    factory.createMediaSource(audioManifest, audioItem)
                 )
-                Logger.d("Exception type: ${e.javaClass.simpleName}")
-                Logger.d("Exception message: ${e.message}")
-                throw RuntimeException("Failed to create audio media source", e)
+            } catch (e: Exception) {
+                Logger.e("Invalid DASH source for ${mediaItem.mediaId}: ${e.javaClass.simpleName}")
             }
-        } else {
-            Logger.d("Audio manifest string is null or empty, skipping audio source")
-            null
         }
 
-        Logger.d("CustomMediaSourceFactory videoMediaSource: $videoMediaSource, audioMediaSource: $audioMediaSource")
-
-
-        if (videoMediaSource != null) {
-            mediaSourceList.add(videoMediaSource)
-        }
-        if (audioMediaSource != null) {
-            mediaSourceList.add(audioMediaSource)
-        }
-
-        if (mediaSourceList.isEmpty()) {
-            throw RuntimeException("No media sources could be created")
-        }
-
-        val mergingMediaSource = if (mediaSourceList.size > 1) {
-            MergingMediaSource(true, *mediaSourceList.toTypedArray())
-        } else {
-            mediaSourceList.first()
-        }
-
-        Logger.d("CustomMediaSourceFactory mergingMediaSource: $mergingMediaSource")
-        return mergingMediaSource
+        Logger.d("Merging direct streams for ${mediaItem.mediaId}")
+        val factory = ProgressiveMediaSource.Factory(cacheFactory!!)
+        return MergingMediaSource(
+            true,
+            factory.createMediaSource(mediaItem),
+            factory.createMediaSource(audioItem)
+        )
     }
 
-    @OptIn(UnstableApi::class)
-    private fun createDashManifest(
-        manifestContent: String?,
-        manifestUrl: String?
-    ): DashManifest {
-        try {
-            // Null 체크 및 검증
-            if (manifestContent.isNullOrEmpty()) {
-                throw IllegalArgumentException("Manifest content is null or empty")
-            }
-
-            Logger.d("Parsing DASH manifest:")
-            Logger.d("  - Content length: ${manifestContent.length}")
-            Logger.d("  - URL: $manifestUrl")
-
-            val uri = manifestUrlToUri(manifestUrl)
-            Logger.d("  - Parsed URI: $uri")
-
-            val inputStream =
-                ByteArrayInputStream(manifestContent.toByteArray(StandardCharsets.UTF_8))
-            val manifest = DashManifestParser().parse(uri, inputStream)
-
-            Logger.d("Manifest parsed successfully:")
-            Logger.d("  - Duration: ${manifest.durationMs}ms")
-            Logger.d("  - Period count: ${manifest.periodCount}")
-
-            return manifest
-        } catch (e: Exception) {
-            Logger.e("CustomMediaSourceFactory.createDashManifest: Failed to parse manifest", e)
-            Logger.d("Manifest content preview: ${manifestContent?.take(500)}")
-            throw RuntimeException("Failed to parse DASH manifest: ${e.message}", e)
-        }
-    }
-
-    private fun manifestUrlToUri(manifestUrl: String?): Uri {
-        return manifestUrl?.toUri() ?: "".toUri()
-    }
+    private fun parseManifest(xml: String): DashManifest =
+        xml.byteInputStream().use { DashManifestParser().parse(Uri.EMPTY, it) }
 
     private fun instantiateCacheIfNeeded(context: Context) {
         if (cache == null) {

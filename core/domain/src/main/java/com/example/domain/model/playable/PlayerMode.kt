@@ -13,30 +13,9 @@ enum class PlayerMode {
 }
 
 fun PlayableItem.defaultPlayerMode(): PlayerMode {
-    return when (this) {
-        is PlayableItem.Remote -> PlayerMode.VIDEO
-        is PlayableItem.Local -> {
-            val mimeType = localFile.mimeType.lowercase()
-            when {
-                mimeType.startsWith("audio/") -> PlayerMode.AUDIO
-                mimeType.startsWith("video/") -> PlayerMode.VIDEO
-                localFile.width != null && localFile.height != null -> PlayerMode.VIDEO
-                else -> PlayerMode.AUDIO
-            }
-        }
-    }
+    return PlayerMode.VIDEO
 }
 
 fun PlayableItem.supportedPlayerModes(): Set<PlayerMode> {
-    return when (this) {
-        is PlayableItem.Remote -> setOf(PlayerMode.AUDIO, PlayerMode.VIDEO)
-        is PlayableItem.Local -> {
-            val defaultMode = defaultPlayerMode()
-            if (defaultMode == PlayerMode.VIDEO) {
-                setOf(PlayerMode.AUDIO, PlayerMode.VIDEO)
-            } else {
-                setOf(PlayerMode.AUDIO)
-            }
-        }
-    }
+    return setOf(PlayerMode.VIDEO)
 }

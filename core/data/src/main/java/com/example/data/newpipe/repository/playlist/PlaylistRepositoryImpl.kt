@@ -9,66 +9,79 @@ import com.example.domain.model.youtube.playlist.Playlist
 import com.example.domain.model.youtube.playlist.PlaylistItem
 import com.example.domain.repository.PlaylistRepository
 import com.example.util.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 class PlaylistRepositoryImpl @Inject constructor(
     private val newPipeManager: NewPipeManager,
+    private val charts: NationalPlaylistCache,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher
 ): PlaylistRepository {
 
-    private var playlistPager: PlaylistPager? = null
     private var playlistItemPager: PlaylistItemPager? = null
 
-    override suspend fun fetchPlaylistResult(playlistId: String): Result<Playlist> {
-        return withContext(ioDispatcher) {
-            try {
-                val linkHandler = newPipeManager.getPlaylistHandler(playlistId)
-                val playlistExtractor = newPipeManager.youtubeService.getPlaylistExtractor(linkHandler)
-                playlistExtractor.fetchPage()
+    override fun cachedPlaylistItems(playlistId: String) = charts.recentItems(playlistId)
 
-                val playlist = InfoItemMapper.playlistExtractorToPlaylistData(playlistExtractor)
-                Result.success(playlist)
+    override suspend fun fetchPlaylistResult(playlistId: String): Result<Playlist> =
+        withContext(ioDispatcher) {
+            try {
+                val page = firstPage(playlistId, forHome = true)
+                Result.success(requireNotNull(page.playlist))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Logger.e("Error fetching playlist for playlistId: $playlistId", e)
                 Result.failure(e)
             }
         }
-    }
 
-    override suspend fun fetchPlaylistItemsResult(playlistId: String): Result<List<PlaylistItem>> {
-        return withContext(ioDispatcher) {
+    override suspend fun fetchPlaylistItemsResult(playlistId: String): Result<List<PlaylistItem>> =
+        withContext(ioDispatcher) {
             try {
-                val linkHandler = newPipeManager.getPlaylistHandler(playlistId)
-                val playlistExtractor = newPipeManager.youtubeService.getPlaylistExtractor(linkHandler)
-                playlistExtractor.fetchPage()
-
-                val rawInitialCount = playlistExtractor.initialPage.items.size
-                val pager = PlaylistItemPager(
-                    newPipeManager.youtubeService,
-                    playlistExtractor,
-                    initialPageFetched = true
-                )
-                playlistItemPager = pager
-
-                val items = pager.getNextPage()
-                val hasMore = pager.isHasNextPage()
-                Logger.i(
-                    "PLAYLIST_ITEMS_FETCH playlistId=$playlistId rawInitialCount=$rawInitialCount " +
-                        "mappedCount=${items.size} hasMore=$hasMore"
-                )
-                if (items.isEmpty()) {
-                    Logger.e(
-                        "PLAYLIST_ITEMS_EMPTY playlistId=$playlistId rawInitialCount=$rawInitialCount " +
-                            "hasMore=$hasMore"
-                    )
-                }
-                Result.success(items)
+                val page = firstPage(playlistId, forHome = false)
+                currentCoroutineContext().ensureActive()
+                playlistItemPager = page.next
+                Logger.i("PLAYLIST_ITEMS_FETCH playlistId=$playlistId mappedCount=${page.items.size} hasMore=${page.next != null}")
+                Result.success(page.items)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Logger.e("Error fetching playlist items for playlistId: $playlistId", e)
                 Result.failure(e)
             }
+        }
+
+    private suspend fun firstPage(playlistId: String, forHome: Boolean): NationalPlaylistCache.FirstPage {
+        // Home passes a URL, while navigation passes the canonical playlist ID.
+        val handler = newPipeManager.getPlaylistHandler(playlistId)
+        val id = handler.id
+        val national = charts.containsId(id)
+        return charts.getOrLoad(id) {
+            val extractor = newPipeManager.youtubeService.getPlaylistExtractor(handler)
+            extractor.fetchPage()
+            Logger.d("PLAYLIST_PAGE_NETWORK playlistId=$id")
+            val playlist = if (forHome || national) {
+                InfoItemMapper.playlistExtractorToPlaylistData(extractor)
+            } else null
+            if (forHome && !national) {
+                return@getOrLoad NationalPlaylistCache.FirstPage(playlist, emptyList())
+            }
+            val pager = PlaylistItemPager(newPipeManager.youtubeService, extractor, initialPageFetched = true)
+            val items = try {
+                pager.getNextPage()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A failed prefetch must not remove a usable card from Home.
+                if (!forHome) throw e
+                Logger.e("Playlist prefetch failed for $id", e)
+                emptyList()
+            }
+            NationalPlaylistCache.FirstPage(playlist, items, pager.takeIf { it.isHasNextPage() })
         }
     }
 

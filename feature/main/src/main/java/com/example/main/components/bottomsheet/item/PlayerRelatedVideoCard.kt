@@ -51,7 +51,7 @@ fun PlayerRelatedVideoCard(
             .padding(horizontal = 8.dp, vertical = 4.dp),
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
+        tonalElevation = 0.dp,
         shadowElevation = 1.dp
     ) {
         Row(

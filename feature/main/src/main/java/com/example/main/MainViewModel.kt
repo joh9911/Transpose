@@ -48,10 +48,8 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import org.schabi.newpipe.extractor.services.youtube.dashmanifestcreators.YoutubeProgressiveDashManifestCreator
 import org.schabi.newpipe.extractor.stream.VideoStream
 import javax.inject.Inject
-import kotlin.math.abs
 
 private const val SEARCH_QUERY = "search_query"
 private const val MANUAL_UPDATE_CHECK_COOLDOWN_MS = 30_000L
@@ -112,6 +110,7 @@ class MainViewModel @Inject constructor(
 
             _videoDetailUiState.value = VideoDetailUiState.Loading
             val result = videoRepository.fetchVideoDetail(video)
+            if (nowPlayingStateHolder.currentVideo.value?.id != video.id) return@launch
             if (result.isSuccess) {
                 val videoDetail = result.getOrNull()
 
@@ -150,151 +149,19 @@ class MainViewModel @Inject constructor(
     private val selectStreamUseCase = SelectStreamUseCase()
 
     private fun updateMediaItemWithFullInfo(videoDetail: VideoDetail?) {
-        videoDetail ?: return
-
-        val videoDefaultStreamUrl = videoDetail.videoStreamContent
-        if (videoDefaultStreamUrl == null) {
-            Logger.e("videoStreamContent is null for video: ${videoDetail.id}")
-            val userMessage = playbackUnavailableMessage()
-            mediaPlaybackManager.failPendingMediaItem(
-                itemId = videoDetail.id,
-                message = userMessage
-            )
-            _videoDetailUiState.value = VideoDetailUiState.Error(userMessage)
-            viewModelScope.launch {
-                _toastEvent.send(userMessage)
-            }
+        if (videoDetail == null || currentVideo.value?.id != videoDetail.id) return
+        val selected = selectStreamUseCase.selectStreams(videoDetail, videoQuality.value, audioQuality.value)
+        if (selected == null) {
+            Logger.e("No playable video/audio combination for ${videoDetail.id}")
+            val message = context.getString(R.string.playback_no_streams)
+            mediaPlaybackManager.failPendingMediaItem(videoDetail.id, message)
+            _videoDetailUiState.value = VideoDetailUiState.Error(message)
+            _toastEvent.trySend(message)
             return
         }
 
-        val currentVideoQuality = videoQuality.value
-        val currentAudioQuality = audioQuality.value
-
-        Logger.d("Quality change requested: video=${currentVideoQuality.displayName}, audio=${currentAudioQuality.displayName}")
-        Logger.i(
-            "VIDEO_STREAM_SELECTION_INPUT videoId=${videoDetail.id} " +
-                "requestedVideo=${currentVideoQuality.displayName} requestedAudio=${currentAudioQuality.displayName} " +
-                "progressive=${videoDetail.videoStreams?.size ?: 0} " +
-                "videoOnly=${videoDetail.videoOnlyStreams?.size ?: 0} " +
-                "audioOnly=${videoDetail.audioOnlyStreams?.size ?: 0}"
-        )
-
-        // 특정 화질 선택: DASH 소스 사용 (video + audio 병합)
-        val selectedStreams = selectStreamUseCase.selectStreams(
-            videoStreams = videoDetail.videoOnlyStreams,
-            audioStreams = videoDetail.audioOnlyStreams,
-            videoQuality = currentVideoQuality,
-            audioQuality = currentAudioQuality
-        )
-
-        val videoStream = selectedStreams.videoStream
-        val audioStream = selectedStreams.audioStream
-
-        // AUTO: Progressive 소스 사용 (videoStreamContent만 재생)
-        if (currentVideoQuality.isAuto) {
-
-            val audioStream = videoDetail.audioOnlyStreams
-                ?.find { it.itag == currentAudioQuality.itag }
-                ?: videoDetail.audioOnlyStreams?.firstOrNull()
-
-            Logger.d("Using Progressive source (AUTO)")
-            _appliedVideoQuality.value = videoDetail.progressiveVideoQuality() ?: VideoQuality.AUTO
-            mediaPlaybackManager.updateMediaItemWithFullInfo(
-                itemId = videoDetail.id,
-                videoQuality = currentVideoQuality,
-                videoDefaultStreamUrl = videoDefaultStreamUrl,
-                videoOnlyStreamUrl = videoStream?.content,
-                audioOnlyStreamUrl = audioStream?.content,
-                videoManifestString = null,
-                audioManifestsString = null,
-            )
-            return
-        }
-
-
-        if (videoStream == null || audioStream == null) {
-            val progressiveStream = videoDetail.selectProgressiveStream(currentVideoQuality)
-            if (progressiveStream != null) {
-                Logger.i(
-                    "VIDEO_QUALITY_USE_PROGRESSIVE videoId=${videoDetail.id} " +
-                        "requested=${currentVideoQuality.displayName} " +
-                        "selected=${progressiveStream.streamSummary()} " +
-                        "videoStreamFound=${videoStream != null} audioStreamFound=${audioStream != null}"
-                )
-                _appliedVideoQuality.value = progressiveStream.toVideoQuality() ?: VideoQuality.AUTO
-                mediaPlaybackManager.updateMediaItemWithFullInfo(
-                    itemId = videoDetail.id,
-                    videoQuality = currentVideoQuality,
-                    videoDefaultStreamUrl = progressiveStream.content,
-                    videoOnlyStreamUrl = null,
-                    audioOnlyStreamUrl = null,
-                    videoManifestString = null,
-                    audioManifestsString = null,
-                )
-                return
-            }
-
-            Logger.e(
-                "VIDEO_QUALITY_FALLBACK_TO_PROGRESSIVE videoId=${videoDetail.id} " +
-                    "requested=${currentVideoQuality.displayName} " +
-                    "videoStreamFound=${videoStream != null} audioStreamFound=${audioStream != null} " +
-                    "progressive=${videoDetail.videoStreams?.size ?: 0} " +
-                    "videoOnly=${videoDetail.videoOnlyStreams?.size ?: 0} " +
-                    "audioOnly=${videoDetail.audioOnlyStreams?.size ?: 0}"
-            )
-            _appliedVideoQuality.value = videoDetail.progressiveVideoQuality() ?: VideoQuality.AUTO
-            mediaPlaybackManager.updateMediaItemWithFullInfo(
-                itemId = videoDetail.id,
-                videoQuality = currentVideoQuality,
-                videoDefaultStreamUrl = videoDefaultStreamUrl,
-                videoOnlyStreamUrl = null,
-                audioOnlyStreamUrl = null,
-                videoManifestString = null,
-                audioManifestsString = null,
-            )
-            return
-        }
-
-        // DASH manifest 생성 시도, 실패하면 Progressive로 fallback
-        try {
-            Logger.d("Using DASH source: video=${videoStream.itag} ${videoStream.quality}, audio=${audioStream.itag}")
-            _appliedVideoQuality.value = videoStream.toVideoQuality() ?: currentVideoQuality
-
-            val videoManifestString = YoutubeProgressiveDashManifestCreator
-                .fromProgressiveStreamingUrl(
-                    videoStream.content,
-                    videoStream.itagItem!!,
-                    videoDetail.duration
-                )
-            val audioManifestString = YoutubeProgressiveDashManifestCreator
-                .fromProgressiveStreamingUrl(
-                    audioStream.content,
-                    audioStream.itagItem!!,
-                    videoDetail.duration
-                )
-
-            mediaPlaybackManager.updateMediaItemWithFullInfo(
-                itemId = videoDetail.id,
-                videoQuality = currentVideoQuality,
-                videoDefaultStreamUrl = videoDefaultStreamUrl,
-                videoOnlyStreamUrl = videoStream.content,
-                audioOnlyStreamUrl = audioStream.content,
-                videoManifestString = videoManifestString,
-                audioManifestsString = audioManifestString,
-            )
-        } catch (e: Exception) {
-            Logger.d("DASH manifest creation failed, falling back to Progressive: ${e.message}")
-            _appliedVideoQuality.value = videoDetail.progressiveVideoQuality() ?: VideoQuality.AUTO
-            mediaPlaybackManager.updateMediaItemWithFullInfo(
-                itemId = videoDetail.id,
-                videoQuality = currentVideoQuality,
-                videoDefaultStreamUrl = videoDefaultStreamUrl,
-                videoOnlyStreamUrl = null,
-                audioOnlyStreamUrl = null,
-                videoManifestString = null,
-                audioManifestsString = null,
-            )
-        }
+        _appliedVideoQuality.value = selected.quality
+        mediaPlaybackManager.updateMediaItemWithFullInfo(videoDetail.id, selected)
     }
 
     private fun logVideoStreamAvailability(videoDetail: VideoDetail) {
@@ -339,35 +206,6 @@ class MainViewModel @Inject constructor(
 
     private fun VideoStream.streamSummary(): String {
         return "$itag:${getQuality()}/${getResolution()}/h=$height"
-    }
-
-    private fun VideoDetail.progressiveVideoQuality(): VideoQuality? {
-        return videoStreams?.firstOrNull()?.toVideoQuality()
-    }
-
-    private fun VideoDetail.selectProgressiveStream(videoQuality: VideoQuality): VideoStream? {
-        val streams = videoStreams.orEmpty()
-        if (streams.isEmpty()) return null
-        val targetHeight = videoQuality.height ?: return streams.firstOrNull()
-        return streams.firstOrNull { it.toVideoQuality()?.height == targetHeight }
-            ?: streams.minByOrNull { stream ->
-                val streamHeight = stream.toVideoQuality()?.height ?: stream.height
-                if (streamHeight <= 0) Int.MAX_VALUE else abs(streamHeight - targetHeight)
-            }
-    }
-
-    private fun VideoStream.toVideoQuality(): VideoQuality? {
-        return VideoQuality.entries.firstOrNull { it.height == height }
-            ?: getQuality().toVideoQuality()
-            ?: getResolution().toVideoQuality()
-    }
-
-    private fun String?.toVideoQuality(): VideoQuality? {
-        val streamHeight = this
-            ?.let { Regex("(\\d{3,4})p").find(it)?.groupValues?.getOrNull(1) }
-            ?.toIntOrNull()
-            ?: return null
-        return VideoQuality.entries.firstOrNull { it.height == streamHeight }
     }
 
     @OptIn(FlowPreview::class)

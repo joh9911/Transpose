@@ -1,14 +1,14 @@
 package com.example.main.components.bottomsheet.item
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.SheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.Color
 import com.example.domain.model.library.MyPlaylist
 import com.example.domain.model.playable.PlayableItem
 import com.example.domain.model.youtube.video.Video
@@ -33,21 +33,17 @@ fun VideoDetailPanel(
     onAddItemToPlaylist: (PlayableItem, Long) -> Unit,
     onNavigateToChannelScreen: (String) -> Unit,
     bottomSheetState: SheetState,
-    reservePlaylistButtonSpace: Boolean,
+    listState: LazyListState,
     modifier: Modifier,
 ) {
 
-    val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
     val isLocalFile = currentItem is PlayableItem.Local
 
     LazyColumn(
-        modifier = modifier,
-        state = listState,
-        contentPadding = PaddingValues(
-            bottom = if (reservePlaylistButtonSpace) 96.dp else 0.dp
-        )
+        modifier = modifier.background(Color(0xFFF6F7FA)),
+        state = listState
     ) {
         item(key = "video_info", contentType = "video_info") {
             VideoInfoCardItem(currentItem = currentItem)

@@ -14,6 +14,7 @@ import com.example.media.CustomMediaSourceFactory
 import com.example.media.audio.SignalsmithAudioProcessor
 import com.example.media.audio.ProcessorRenderersFactory
 import com.example.media.audio.VocalRemovalProcessor
+import com.example.media.audio.VocalRemovalThermalPolicy
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -67,7 +68,9 @@ class MediaModule {
                     2_000
                 )
                 .setTargetBufferBytes(5 * 1024 * 1024)
-                .setPrioritizeTimeOverSizeThresholds(false)
+                // After a seek, back-buffered samples and one DASH track can fill
+                // the byte target before both tracks have playable data ahead.
+                .setPrioritizeTimeOverSizeThresholds(true)
                 .setBackBuffer(10_000, true)
                 .build()
         )
@@ -87,8 +90,19 @@ class MediaModule {
 
     @Provides
     @Singleton
-    fun provideVocalRemovalProcessor(@ApplicationContext context: Context): VocalRemovalProcessor {
-        return VocalRemovalProcessor(context)
+    fun provideVocalRemovalThermalPolicy(
+        @ApplicationContext context: Context
+    ): VocalRemovalThermalPolicy {
+        return VocalRemovalThermalPolicy(context)
+    }
+
+    @Provides
+    @Singleton
+    fun provideVocalRemovalProcessor(
+        @ApplicationContext context: Context,
+        thermalPolicy: VocalRemovalThermalPolicy
+    ): VocalRemovalProcessor {
+        return VocalRemovalProcessor(context, thermalPolicy)
     }
 
     @OptIn(UnstableApi::class)

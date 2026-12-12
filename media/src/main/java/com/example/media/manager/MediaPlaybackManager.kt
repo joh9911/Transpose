@@ -7,7 +7,6 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
-import androidx.media3.common.Timeline
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
@@ -16,7 +15,7 @@ import androidx.media3.session.MediaController
 import com.example.domain.model.local_file.LocalFileData
 import com.example.domain.model.playable.PlayableItem
 import com.example.domain.model.preferences.RepeatMode
-import com.example.domain.model.preferences.VideoQuality
+import com.example.domain.usecase.SelectStreamUseCase.SelectedStreams
 import com.example.domain.model.youtube.video.Video
 import com.example.media.PendingMediaItemResolver
 import com.example.media.state_holder.NowPlayingStateHolder
@@ -26,7 +25,6 @@ import com.example.util.CrashReporter
 import com.example.util.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -47,8 +45,6 @@ class MediaPlaybackManager @Inject constructor(
     private val mainDispatcher = Dispatchers.Main
 
     private val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
-
-    private var updateMediaItemJob: Job? = null
 
     private var lastStateUpdateTime = 0L
     private val stateUpdateThrottleMs = 100L
@@ -242,106 +238,38 @@ class MediaPlaybackManager @Inject constructor(
         }
     }
 
-    fun updateMediaItemWithFullInfo(
-        itemId: String,
-        videoDefaultStreamUrl: String,
-        videoOnlyStreamUrl: String?,
-        audioOnlyStreamUrl: String?,
-        videoQuality: VideoQuality,
-        videoManifestString: String?,
-        audioManifestsString: String?,
-    ) {
+    fun updateMediaItemWithFullInfo(itemId: String, streams: SelectedStreams) {
         val ctrl = mediaControllerFlow.value ?: return
-        val currentPosition = ctrl.currentPosition
-        val shouldPlayWhenReady = ctrl.playWhenReady
+        val currentItem = ctrl.currentMediaItem ?: return
+        if (currentItem.mediaId != itemId) return
 
-        updateMediaItemJob?.cancel()
-        PendingMediaItemResolver.resolve(itemId, videoDefaultStreamUrl)
+        val audio = streams.separateAudio
+        val currentUri = currentItem.localConfiguration?.uri
+        if (currentUri.toString() == streams.videoUrl &&
+            currentItem.mediaMetadata.extras?.getString("audioUrl") == audio?.url
+        ) return
 
-        ctrl.addListener(object : Player.Listener {
-            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
-                if (currentPosition > 5000) {
-                    ctrl.seekTo(currentPosition)
-                }
-                ctrl.removeListener(this)
-            }
-        })
-
-        if (videoQuality.isAuto) {
-            val streamUrl = videoDefaultStreamUrl
-
-            Logger.d("MediaPlaybackManager: Switching to AUTO source (progressive video+audio)")
-            Logger.d("streamUrl: $streamUrl")
-
-            updateMediaItemJob = scope.launch {
-                val currentIndex = ctrl.currentMediaItemIndex
-
-                if (currentIndex < 0 || currentIndex >= ctrl.mediaItemCount) return@launch
-
-                val currentItem = ctrl.getMediaItemAt(currentIndex)
-                if (currentItem.mediaId == itemId) {
-                    val currentUri = currentItem.localConfiguration?.uri?.toString()
-                    if (currentUri == streamUrl) {
-                        Logger.d("MediaItem already has correct URL, skipping update")
-                        return@launch
-                    }
-
-                    val updatedMetadata = currentItem.mediaMetadata.buildUpon()
-                        .setExtras(android.os.Bundle().apply {
-                            putString("videoQuality", videoQuality.name)
-                        })
-                        .build()
-                    val updatedMediaItem = currentItem.buildUpon()
-                        .setUri(streamUrl)
-                        .setMediaMetadata(updatedMetadata)
-                        .build()
-
-                    ctrl.replaceMediaItem(currentIndex, updatedMediaItem)
-                    ctrl.prepare()
-                    if (shouldPlayWhenReady) {
-                        ctrl.play()
-                    }
-                }
-            }
-        } else {
-            Logger.d("MediaPlaybackManager: Switching to ${videoQuality.displayName} (DASH) source")
-            updateMediaItemJob = scope.launch {
-                val currentIndex = ctrl.currentMediaItemIndex
-
-                if (currentIndex < 0 || currentIndex >= ctrl.mediaItemCount) return@launch
-
-                val currentItem = ctrl.getMediaItemAt(currentIndex)
-                if (currentItem.mediaId == itemId) {
-                    val currentUri = currentItem.localConfiguration?.uri?.toString()
-                    val currentQuality = currentItem.mediaMetadata.extras?.getString("videoQuality")
-                    if (currentUri == videoOnlyStreamUrl && currentQuality == videoQuality.name) {
-                        Logger.d("MediaItem already has correct URL and quality, skipping update")
-                        return@launch
-                    }
-
-                    val updatedMetadata = currentItem.mediaMetadata.buildUpon()
-                        .setExtras(android.os.Bundle().apply {
-                            putString("videoQuality", videoQuality.name)
-                            putString("videoManifestString", videoManifestString)
-                            putString("audioManifestString", audioManifestsString)
-                            putString("videoUrl", videoOnlyStreamUrl)
-                            putString("audioUrl", audioOnlyStreamUrl)
-                        })
-                        .build()
-
-                    val updatedMediaItem = currentItem.buildUpon()
-                        .setUri(videoOnlyStreamUrl)
-                        .setMediaMetadata(updatedMetadata)
-                        .build()
-
-                    ctrl.replaceMediaItem(currentIndex, updatedMediaItem)
-                    ctrl.prepare()
-                    if (shouldPlayWhenReady) {
-                        ctrl.play()
-                    }
-                }
+        val extras = android.os.Bundle().apply {
+            putString("videoQuality", streams.quality.name)
+            if (audio != null) {
+                putString("audioUrl", audio.url)
+                putString("videoManifestString", audio.manifests?.video)
+                putString("audioManifestString", audio.manifests?.audio)
             }
         }
+        val updated = currentItem.buildUpon()
+            .setUri(streams.videoUrl)
+            .setMediaMetadata(currentItem.mediaMetadata.buildUpon().setExtras(extras).build())
+            .build()
+
+        val index = ctrl.currentMediaItemIndex
+        val position = ctrl.currentPosition
+        // The pending loader can only open a combined stream. Replacing it cancels
+        // the wait for split tracks without starting a video-only request.
+        if (audio == null) PendingMediaItemResolver.resolve(itemId, streams.videoUrl)
+        ctrl.replaceMediaItem(index, updated)
+        if (position > 0) ctrl.seekTo(index, position)
+        ctrl.prepare()
     }
 
     fun failPendingMediaItem(itemId: String, message: String) {
@@ -635,7 +563,6 @@ class MediaPlaybackManager @Inject constructor(
     }
 
     fun release() {
-        updateMediaItemJob?.cancel()
         scope.launch {
             controllerProvider.mediaController.value?.removeListener(playerListener)
             controllerProvider.release()

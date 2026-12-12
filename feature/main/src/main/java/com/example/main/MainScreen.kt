@@ -2,7 +2,11 @@ package com.example.main
 
 import UpdateDialog
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,6 +29,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
@@ -35,11 +40,15 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -154,6 +163,10 @@ fun MainScreen(
     val convertNavController = rememberNavController()
 
     var selectedTab by remember { mutableStateOf<MainTab>(MainTab.Home) }
+    var fullscreenRequested by rememberSaveable { mutableStateOf(false) }
+    // Keep the current layout until Android delivers the new orientation.
+    val isFullscreen = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val activity = remember(context) { context.findActivity() }
 
     val activeNavController = when (selectedTab) {
         MainTab.Home -> homeNavController
@@ -254,6 +267,38 @@ fun MainScreen(
             }
     }
 
+    LaunchedEffect(isFullscreen) {
+        if (isFullscreen) {
+            searchBarState = SearchBarState.CLOSED
+            mainViewModel.setLocalSearchActive(false)
+            sheetState.expand()
+        }
+    }
+
+    LaunchedEffect(activity, fullscreenRequested) {
+        activity?.requestedOrientation = if (fullscreenRequested) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
+    LaunchedEffect(activity, isFullscreen) {
+        activity ?: return@LaunchedEffect
+
+        val window = activity.window
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (isFullscreen) {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            WindowCompat.setDecorFitsSystemWindows(window, true)
+        }
+    }
+
     LaunchedEffect(Unit) {
         snapshotFlow { bottomSheetOffset }
             .map { progress ->
@@ -310,26 +355,28 @@ fun MainScreen(
                 parentScaffoldHeightPx = coordinates.size.height.toFloat()
             },
         bottomBar = {
-            BottomNavigationBar(
-                searchBarState = searchBarState,
-                bottomSheetOffset = { bottomSheetOffset },
-                selectedTab = selectedTab,
-                onTabSelected = { tab -> selectedTab = tab },
-                onTabReselected = { tab ->
-                    val navController = when (tab) {
-                        MainTab.Home -> homeNavController
-                        MainTab.Library -> libraryNavController
-                        MainTab.Convert -> convertNavController
-                    }
-                    val startRoute = when (tab) {
-                        MainTab.Home -> HomeRoutes.Playlist.route
-                        MainTab.Library -> LibraryRoutes.MyPlaylist.route
-                        MainTab.Convert -> ConvertRoutes.AudioEdit.route
-                    }
-                    navController.popBackStack(startRoute, inclusive = false)
-                },
-                isLocalSearchActive = isLocalSearchActive,
-            )
+            if (!isFullscreen) {
+                BottomNavigationBar(
+                    searchBarState = searchBarState,
+                    bottomSheetOffset = { bottomSheetOffset },
+                    selectedTab = selectedTab,
+                    onTabSelected = { tab -> selectedTab = tab },
+                    onTabReselected = { tab ->
+                        val navController = when (tab) {
+                            MainTab.Home -> homeNavController
+                            MainTab.Library -> libraryNavController
+                            MainTab.Convert -> convertNavController
+                        }
+                        val startRoute = when (tab) {
+                            MainTab.Home -> HomeRoutes.Playlist.route
+                            MainTab.Library -> LibraryRoutes.MyPlaylist.route
+                            MainTab.Convert -> ConvertRoutes.AudioEdit.route
+                        }
+                        navController.popBackStack(startRoute, inclusive = false)
+                    },
+                    isLocalSearchActive = isLocalSearchActive,
+                )
+            }
         }
     ) { innerPadding ->
         scaffoldInnerPaddingBottomPadding = innerPadding.calculateBottomPadding()
@@ -366,6 +413,8 @@ fun MainScreen(
             searchBarState = searchBarState,
             innerPadding = innerPadding,
             bottomSheetState = sheetState,
+            isFullscreen = isFullscreen,
+            onFullscreenChange = { fullscreenRequested = it },
             onNavigateToChannelScreen = { channelId ->
                 activeNavController.navigate(channelRouteFor(selectedTab, channelId))
             },
@@ -374,64 +423,72 @@ fun MainScreen(
         ) { playerBottomSheetScaffoldPadding ->
             val bottomNavHeightPx = with(density) { 56.dp.roundToPx() }
 
-            when (selectedTab) {
-                MainTab.Home -> {
-                    HomeNavHost(
-                        navController = homeNavController,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.White)
-                            .nestedScroll(nestedScrollConnection)
-                            .dynamicBottomPadding(
-                                bottomNavHeightPx = bottomNavHeightPx,
-                                isBottomNavHidden = isLocalSearchActive
-                        ),
-                        onUpdateCheckClick = onUpdateCheckClick,
-                        onContactClick = onContactClick,
-                        onChromeExtensionClick = onChromeExtensionClick,
-                        bottomSheetState = sheetState
-                    )
-                }
+            if (isFullscreen) {
+                androidx.compose.foundation.layout.Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                )
+            } else {
+                when (selectedTab) {
+                    MainTab.Home -> {
+                        HomeNavHost(
+                            navController = homeNavController,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.White)
+                                .nestedScroll(nestedScrollConnection)
+                                .dynamicBottomPadding(
+                                    bottomNavHeightPx = bottomNavHeightPx,
+                                    isBottomNavHidden = isLocalSearchActive
+                                ),
+                            onUpdateCheckClick = onUpdateCheckClick,
+                            onContactClick = onContactClick,
+                            onChromeExtensionClick = onChromeExtensionClick,
+                            bottomSheetState = sheetState
+                        )
+                    }
 
-                MainTab.Library -> {
-                    LibraryNavHost(
-                        navController = libraryNavController,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.White)
-                            .nestedScroll(nestedScrollConnection)
-                            .dynamicBottomPadding(
-                                bottomNavHeightPx = bottomNavHeightPx,
-                                isBottomNavHidden = isLocalSearchActive
-                            ),
-                        bottomSheetState = sheetState,
-                        navigateToHomeTab = { selectedTab = MainTab.Home },
-                        onUpdateCheckClick = onUpdateCheckClick,
-                        onContactClick = onContactClick,
-                        onChromeExtensionClick = onChromeExtensionClick,
-                        localSearchQuery = localSearchQuery,
-                        isLocalSearchActive = isLocalSearchActive,
-                        onCloseLocalSearch = { mainViewModel.setLocalSearchActive(false) }
-                    )
-                }
+                    MainTab.Library -> {
+                        LibraryNavHost(
+                            navController = libraryNavController,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.White)
+                                .nestedScroll(nestedScrollConnection)
+                                .dynamicBottomPadding(
+                                    bottomNavHeightPx = bottomNavHeightPx,
+                                    isBottomNavHidden = isLocalSearchActive
+                                ),
+                            bottomSheetState = sheetState,
+                            navigateToHomeTab = { selectedTab = MainTab.Home },
+                            onUpdateCheckClick = onUpdateCheckClick,
+                            onContactClick = onContactClick,
+                            onChromeExtensionClick = onChromeExtensionClick,
+                            localSearchQuery = localSearchQuery,
+                            isLocalSearchActive = isLocalSearchActive,
+                            onCloseLocalSearch = { mainViewModel.setLocalSearchActive(false) }
+                        )
+                    }
 
-                MainTab.Convert -> {
-                    ConvertNavHost(
-                        navController = convertNavController,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.White)
-                            .nestedScroll(nestedScrollConnection)
-                            .dynamicBottomPadding(
-                                bottomNavHeightPx = bottomNavHeightPx,
-                                isBottomNavHidden = isLocalSearchActive
-                            ),
-                        bottomSheetState = sheetState,
-                        navigateToHomeTab = { selectedTab = MainTab.Home },
-                        onUpdateCheckClick = onUpdateCheckClick,
-                        onContactClick = onContactClick,
-                        onChromeExtensionClick = onChromeExtensionClick,
-                    )
+                    MainTab.Convert -> {
+                        ConvertNavHost(
+                            navController = convertNavController,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.White)
+                                .nestedScroll(nestedScrollConnection)
+                                .dynamicBottomPadding(
+                                    bottomNavHeightPx = bottomNavHeightPx,
+                                    isBottomNavHidden = isLocalSearchActive
+                                ),
+                            bottomSheetState = sheetState,
+                            navigateToHomeTab = { selectedTab = MainTab.Home },
+                            onUpdateCheckClick = onUpdateCheckClick,
+                            onContactClick = onContactClick,
+                            onChromeExtensionClick = onChromeExtensionClick,
+                        )
+                    }
                 }
             }
 
@@ -443,6 +500,11 @@ fun MainScreen(
 
 
     BackHandler {
+        if (isFullscreen || fullscreenRequested) {
+            fullscreenRequested = false
+            return@BackHandler
+        }
+
         // 1순위: BottomSheet가 확장된 경우 먼저 축소
         if (sheetState.currentValue == SheetValue.Expanded) {
             coroutineScope.launch {
@@ -550,6 +612,12 @@ private fun channelRouteFor(tab: MainTab, channelId: String) = when (tab) {
 private const val SYSTEM_BAR_COLOR_STEPS = 24f
 private const val TRANSPOSE_LIVE_CHROME_WEB_STORE_URL =
     "https://chromewebstore.google.com/detail/transpose-live-real-time/kieeaonfgnemfoimiiighmmajeihggcj"
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 /**
 BottomSheet이 확장/축소될 때마다 Scaffold의 콘텐츠가 BottomNavigationBar에 가려지는 문제 해결을 위한 Modifier
