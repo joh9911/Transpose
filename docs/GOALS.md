@@ -1,6 +1,6 @@
 # 개발 목표와 보컬 제거 개선 계획
 
-갱신일: 2026-12-13. 현재 구현은 [README](../README.md), 실제 검증 결과는 [VALIDATION](VALIDATION.md)을 기준으로 한다.
+갱신일: 2026-12-13. 현재 구현은 [개발 가이드](README.md), 실제 검증 결과는 [VALIDATION](VALIDATION.md)을 기준으로 한다.
 
 ## 1.3.1 배포 전 확인
 
